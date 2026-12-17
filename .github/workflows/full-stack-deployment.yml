@@ -60,6 +60,8 @@ jobs:
     name: Build Frontend
     runs-on: ubuntu-latest
     needs: build_backend
+    environment:
+      name: ${{ github.event.inputs.environment }}
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -77,6 +79,15 @@ jobs:
       - name: Install dependencies
         working-directory: ./web-app
         run: npm install
+
+      # Inject environment-specific API URL from GitHub Environment variable
+      - name: Configure API URL
+        working-directory: ./web-app
+        env:
+          AZURE_API_BASE_URL: ${{ vars.AZURE_API_BASE_URL }}
+        run: |
+          lower_env=$(echo "${{ github.event.inputs.environment }}" | tr '[:upper:]' '[:lower:]')
+          node scripts/set-api-url.mjs "$lower_env" "$AZURE_API_BASE_URL"
 
       # Build the Angular app
       - name: Build Angular app
