@@ -16,8 +16,6 @@ namespace functions;
 
 public class SyncBybitOrders
 {
-    private readonly IBybitService _bybitService;
-    private readonly IBybitOrderSyncService _orderSyncService;
     private readonly IBybitAccountSyncService _accountSyncService;
     private readonly IKeyVaultService _keyVaultService;
     private readonly DataContext _context;
@@ -26,8 +24,6 @@ public class SyncBybitOrders
     private readonly IEmailService _emailService;
 
     public SyncBybitOrders(
-        IBybitService bybitService,
-        IBybitOrderSyncService orderSyncService,
         IBybitAccountSyncService accountSyncService,
         IKeyVaultService keyVaultService,
         DataContext context,
@@ -35,8 +31,6 @@ public class SyncBybitOrders
         IConfiguration configuration,
         IEmailService emailService)
     {
-        _bybitService = bybitService;
-        _orderSyncService = orderSyncService;
         _accountSyncService = accountSyncService;
         _keyVaultService = keyVaultService;
         _context = context;
@@ -46,7 +40,7 @@ public class SyncBybitOrders
     }
 
     [Function("SyncBybitOrders")]
-    public async Task Run([TimerTrigger("*/30 * * * * *")] TimerInfo timer, FunctionContext context)
+    public async Task Run([TimerTrigger("0 */1 * * * *")] TimerInfo timer, FunctionContext context)
     {
         var cancellationToken = context.CancellationToken;
 
@@ -61,9 +55,10 @@ public class SyncBybitOrders
         {
             await SendPendingPauseNotificationsAsync(cancellationToken);
 
+            // Only ids here: each account is loaded when its turn comes, and its assets and transactions are loaded by
+            // the sync service only if it will actually sync (see BybitAccountSyncService.EnsureHistoryLoadedAsync).
             var accounts = await _context.Accounts
-                .Include(a => a.CryptoAssets)
-                    .ThenInclude(ca => ca.Transactions)
+                .AsNoTracking()
                 .Where(a => a.ExternalId != null
                             && a.Enabled
                             && !a.IsDeleted
@@ -72,21 +67,34 @@ public class SyncBybitOrders
                             && _context.ExchangeIntegrations
                                 .Where(integration => integration.UserId == a.UserId && integration.Exchange == "Bybit")
                                 .All(integration => integration.Enabled))
+                .OrderBy(a => a.UserId).ThenBy(a => a.Id)
+                .Select(a => new { a.Id, a.UserId })
                 .ToListAsync(cancellationToken);
 
             if (accounts.Count == 0)
                 return;
 
+            var rateLimited = false;
             foreach (var accountsByUser in accounts.GroupBy(account => account.UserId))
             {
-                var userAccounts = accountsByUser.ToList();
+                var userAccountIds = accountsByUser.Select(account => account.Id).ToList();
                 BybitAccountSyncResult? classifiedFailure = null;
                 BybitAccountSyncResult? otherFailure = null;
                 int? failureAccountId = null;
 
-                foreach (var account in userAccounts)
+                foreach (var accountId in userAccountIds)
                 {
+                    var account = await _context.Accounts.SingleOrDefaultAsync(candidate => candidate.Id == accountId, cancellationToken);
+                    if (account is null)
+                        continue;
+
                     var result = await _accountSyncService.SyncAsync(account, cancellationToken);
+                    if (result.FailureKind == BybitApiFailureKind.RateLimited)
+                    {
+                        rateLimited = true;
+                        break;
+                    }
+
                     if (result.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
                     {
                         classifiedFailure = result;
@@ -98,29 +106,23 @@ public class SyncBybitOrders
                         otherFailure ??= result;
                 }
 
+                // Bybit limits per IP, so every account would hit the same limit: stop the run and let the next one
+                // retry. Nothing is recorded, so a rate limit never counts toward the auto-pause.
+                if (rateLimited)
+                {
+                    _logger.LogWarning("SyncBybitOrders: Bybit rate limit reached; stopping this run, the next one retries");
+                    break;
+                }
+
                 if (classifiedFailure is not null)
-                {
-                    await RecordIntegrationFailureAsync(userAccounts, classifiedFailure, failureAccountId, cancellationToken);
-                    continue;
-                }
-
-                var transferResult = await SyncUniversalTransfersAsync(userAccounts, cancellationToken);
-                if (transferResult.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
-                {
-                    await RecordIntegrationFailureAsync(userAccounts, transferResult, null, cancellationToken);
-                    continue;
-                }
-
-                if (!transferResult.IsSuccess && !transferResult.IsSkipped)
-                    otherFailure ??= transferResult;
-
-                if (otherFailure is not null)
-                {
+                    await RecordIntegrationFailureAsync(accountsByUser.Key, userAccountIds, classifiedFailure, failureAccountId, cancellationToken);
+                else if (otherFailure is not null)
                     await RecordNonTransportFailureAsync(accountsByUser.Key, otherFailure, cancellationToken);
-                    continue;
-                }
+                else
+                    await RecordSuccessfulCycleAsync(accountsByUser.Key, cancellationToken);
 
-                await RecordSuccessfulCycleAsync(accountsByUser.Key, cancellationToken);
+                // Release this user's accounts, assets and transactions before the next user.
+                _context.ChangeTracker.Clear();
             }
 
             await SendPendingPauseNotificationsAsync(cancellationToken);
@@ -137,12 +139,12 @@ public class SyncBybitOrders
     }
 
     private async Task RecordIntegrationFailureAsync(
-        IReadOnlyCollection<Account> accounts,
+        int userId,
+        IReadOnlyCollection<int> accountIds,
         BybitAccountSyncResult failure,
         int? accountId,
         CancellationToken cancellationToken)
     {
-        var userId = accounts.First().UserId;
         var integration = await _context.ExchangeIntegrations
             .SingleOrDefaultAsync(item => item.UserId == userId && item.Exchange == "Bybit", cancellationToken);
         if (integration is null || !integration.Enabled)
@@ -166,8 +168,8 @@ public class SyncBybitOrders
         await _context.SaveChangesAsync(cancellationToken);
 
         BybitCredentialReader.Invalidate(_keyVaultService, userId, null);
-        foreach (var account in accounts)
-            BybitCredentialReader.Invalidate(_keyVaultService, userId, account.Id);
+        foreach (var userAccountId in accountIds)
+            BybitCredentialReader.Invalidate(_keyVaultService, userId, userAccountId);
 
         if (paused)
         {
@@ -260,104 +262,4 @@ public class SyncBybitOrders
             await _context.SaveChangesAsync(cancellationToken);
         }
     }
-
-    private async Task<BybitAccountSyncResult> SyncUniversalTransfersAsync(IReadOnlyCollection<Account> exchangeAccounts, CancellationToken cancellationToken)
-    {
-        var userId = exchangeAccounts.First().UserId;
-        var integration = await _context.ExchangeIntegrations
-            .FirstOrDefaultAsync(i => i.UserId == userId && i.Exchange == "Bybit" && i.Enabled, cancellationToken);
-        if (integration is null)
-            return BybitAccountSyncResult.Succeeded("Bybit integration is disabled or not configured");
-
-        var apiKey = await BybitCredentialReader.ReadAsync(_keyVaultService, userId, null, "api-key", cancellationToken);
-        var apiSecret = await BybitCredentialReader.ReadAsync(_keyVaultService, userId, null, "api-secret", cancellationToken);
-        if (apiKey.IsUnavailable || apiSecret.IsUnavailable
-            || string.IsNullOrWhiteSpace(apiKey.Value) || string.IsNullOrWhiteSpace(apiSecret.Value))
-            return BybitAccountSyncResult.Succeeded("Integration-level Bybit credentials are not configured");
-
-        var startTime = integration.LastSyncAt is { } lastSyncAt
-            ? new DateTimeOffset(lastSyncAt, TimeSpan.Zero).ToUnixTimeMilliseconds()
-            : (long?)null;
-        var region = BybitEndpoints.Parse(integration.Region);
-        List<BybitInternalTransferRow> universalTransfers;
-        try
-        {
-            universalTransfers = await _bybitService.GetUniversalTransferHistoryAsync(
-                apiKey.Value, apiSecret.Value, region, limit: 50, startTime: startTime, cancellationToken: cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            var failure = BybitApiFailureClassifier.Classify(ex);
-            return BybitAccountSyncResult.Failed(
-                failure.Kind == BybitApiFailureKind.PermanentCredential
-                    ? $"Bybit rejected integration credentials: {ex.Message}"
-                    : $"Bybit universal transfer request failed: {ex.Message}",
-                failure.Kind == BybitApiFailureKind.Transport ? 503 : 400,
-                failure.Kind,
-                failure.Code,
-                failure.Endpoint);
-        }
-
-        var candidateAccounts = exchangeAccounts
-            .Where(account => account.Enabled && !account.IsDeleted)
-            .ToList();
-        var readyAccountIds = new HashSet<int>();
-        foreach (var account in candidateAccounts)
-        {
-            var accountApiKey = await BybitCredentialReader.ReadAsync(_keyVaultService, userId, account.Id, "api-key", cancellationToken);
-            var accountApiSecret = await BybitCredentialReader.ReadAsync(_keyVaultService, userId, account.Id, "api-secret", cancellationToken);
-            if (accountApiKey.IsFound && !string.IsNullOrWhiteSpace(accountApiKey.Value)
-                && accountApiSecret.IsFound && !string.IsNullOrWhiteSpace(accountApiSecret.Value))
-                readyAccountIds.Add(account.Id);
-        }
-        var hasFailures = false;
-
-        foreach (var transfer in universalTransfers)
-        {
-            var sourceAccount = FindTransferAccount(candidateAccounts, transfer.FromAccountType, transfer.FromMemberId);
-            var destinationAccount = FindTransferAccount(candidateAccounts, transfer.ToAccountType, transfer.ToMemberId);
-            if (sourceAccount is null || destinationAccount is null)
-            {
-                hasFailures = true;
-                _logger.LogDebug(
-                    "SyncBybitOrders: skipped universal transfer {TransferId} for user {UserId}; source UID {SourceMemberId} linked: {SourceLinked} (account {SourceAccountId}), destination UID {DestinationMemberId} linked: {DestinationLinked} (account {DestinationAccountId})",
-                    transfer.TransferId,
-                    userId,
-                    transfer.FromMemberId,
-                    sourceAccount is not null,
-                    sourceAccount?.Id,
-                    transfer.ToMemberId,
-                    destinationAccount is not null,
-                    destinationAccount?.Id);
-                continue;
-            }
-
-            if (!readyAccountIds.Contains(sourceAccount.Id) || !readyAccountIds.Contains(destinationAccount.Id))
-            {
-                hasFailures = true;
-                _logger.LogDebug("SyncBybitOrders: skipped universal transfer {TransferId}; source account {SourceAccountId} or destination account {DestinationAccountId} is not credential-ready",
-                    transfer.TransferId, sourceAccount.Id, destinationAccount.Id);
-                continue;
-            }
-
-            if (!await _orderSyncService.ProcessInternalTransferAsync(transfer, sourceAccount, userId, cancellationToken)
-                || !await _orderSyncService.ProcessInternalTransferAsync(transfer, destinationAccount, userId, cancellationToken))
-                hasFailures = true;
-        }
-
-        if (hasFailures)
-            return BybitAccountSyncResult.Failed("One or more universal transfers could not be linked or processed.");
-
-        return BybitAccountSyncResult.Succeeded($"Universal transfers synchronized for user {userId}");
-    }
-
-    private static Account? FindTransferAccount(IEnumerable<Account> accounts, string accountType, string memberId) =>
-        accounts.FirstOrDefault(account => account.AccountType == EAccountType.Exchange
-            && (accountType.Equals("FUND", StringComparison.OrdinalIgnoreCase)
-                || accountType.Equals("UNIFIED", StringComparison.OrdinalIgnoreCase))
-            && string.Equals(account.ExternalId, memberId, StringComparison.Ordinal));
 }

@@ -32,10 +32,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Login to Azure with OIDC
-        uses: azure/login@v2
+        uses: azure/login@v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -78,7 +78,7 @@ jobs:
             --resource-group TestDouglas \
             --name dginvest-${{ inputs.target_environment }}-infra \
             --parameters infra/environments/${{ inputs.target_environment }}.bicepparam \
-            --result-format ResourceIdOnly
+            --result-format FullResourcePayloads
 
       - name: Apply infrastructure
         if: ${{ inputs.apply }}
@@ -90,6 +90,41 @@ jobs:
             --name dginvest-${{ inputs.target_environment }}-infra \
             --parameters infra/environments/${{ inputs.target_environment }}.bicepparam \
             --output none
+
+      - name: Remove obsolete per-IP SQL firewall rules
+        if: ${{ inputs.apply }}
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+        run: |
+          set -euo pipefail
+          # Each environment has its own SQL server; take its name from the deployment just applied.
+          SQL_SERVER_NAME=$(az deployment group show \
+            --resource-group TestDouglas \
+            --name "dginvest-${TARGET_ENVIRONMENT}-infra" \
+            --query properties.outputs.sqlServerName.value \
+            --output tsv)
+          test -n "$SQL_SERVER_NAME" || { echo "sqlServerName output not found."; exit 1; }
+          # Earlier deployments added one rule per collected outbound IP, named <env>-app-<n>.
+          # AllowAllWindowsAzureIps now covers Azure-hosted apps, so those rules are removed.
+          # Only this naming pattern is touched; developer or home-IP rules are kept.
+          stale_rules=$(az sql server firewall-rule list \
+            --resource-group TestDouglas \
+            --server "$SQL_SERVER_NAME" \
+            --query "[?starts_with(name, '${TARGET_ENVIRONMENT}-app-')].name" \
+            --output tsv)
+          if [ -z "$stale_rules" ]; then
+            echo "No obsolete ${TARGET_ENVIRONMENT}-app-* firewall rules found."
+            exit 0
+          fi
+          while IFS= read -r rule; do
+            [ -n "$rule" ] || continue
+            echo "Deleting obsolete SQL firewall rule: $rule"
+            az sql server firewall-rule delete \
+              --resource-group TestDouglas \
+              --server "$SQL_SERVER_NAME" \
+              --name "$rule" \
+              --output none
+          done <<< "$stale_rules"
 
       - name: Show deployment outputs
         if: ${{ inputs.apply }}

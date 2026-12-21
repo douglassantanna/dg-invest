@@ -73,8 +73,6 @@ public sealed class ExchangeApiIntegrationFixture : IAsyncLifetime
     {
         using var scope = Factory.Services.CreateScope();
         var function = new SyncBybitOrders(
-            Factory.Bybit,
-            scope.ServiceProvider.GetRequiredService<IBybitOrderSyncService>(),
             scope.ServiceProvider.GetRequiredService<IBybitAccountSyncService>(),
             Factory.KeyVault,
             scope.ServiceProvider.GetRequiredService<DataContext>(),
@@ -255,7 +253,16 @@ public sealed class FakeBybitService : IBybitService
     public int OrderHistoryCallCount { get; private set; }
     public Dictionary<string, BybitWalletBalanceResponse> WalletBalancesByAccountType { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    public bool ValidateWebhookSignature(string rawBody, string signature, string timestamp, string webhookSecret) => true;
+    public Task<BybitApiKeyInfo> GetApiKeyInfoAsync(string apiKey, string apiSecret, BybitRegion region, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new BybitApiKeyInfo { ReadOnly = 1 });
+    public Task<List<BybitOrderData>> GetOpenOrdersAsync(string apiKey, string apiSecret, BybitRegion region, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new List<BybitOrderData>());
+    public Task<BybitOrderData?> GetOrderAsync(string apiKey, string apiSecret, BybitRegion region, string orderId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<BybitOrderData?>(null);
+    public Task<List<BybitExecutionData>> GetExecutionsAsync(string apiKey, string apiSecret, BybitRegion region, long startTime, long endTime, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new List<BybitExecutionData>());
+    public Task<decimal?> GetSpotPriceAtAsync(string coin, DateTimeOffset at, CancellationToken cancellationToken = default) =>
+        Task.FromResult<decimal?>(null);
     public Task<List<BybitSubMember>> GetSubAccountsAsync(string apiKey, string apiSecret, BybitRegion region = BybitRegion.Global)
     {
         LastApiKey = apiKey;

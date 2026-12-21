@@ -1,21 +1,6 @@
 using System.Text.Json.Serialization;
 
 namespace api.Exchanges.Bybit;
-public class BybitWebhookPayload
-{
-    [JsonPropertyName("topic")]
-    public string Topic { get; set; } = string.Empty;
-
-    [JsonPropertyName("id")]
-    public string Id { get; set; } = string.Empty;
-
-    [JsonPropertyName("creationTime")]
-    public string CreationTime { get; set; } = string.Empty;
-
-    [JsonPropertyName("data")]
-    public List<BybitOrderData> Data { get; set; } = new();
-}
-
 public class BybitOrderData
 {
     [JsonPropertyName("symbol")]
@@ -48,6 +33,9 @@ public class BybitOrderData
     [JsonPropertyName("createdTime")]
     public string CreatedTime { get; set; } = string.Empty;
 
+    [JsonPropertyName("updatedTime")]
+    public string UpdatedTime { get; set; } = string.Empty;
+
     [JsonPropertyName("category")]
     public string Category { get; set; } = string.Empty;
 }
@@ -77,4 +65,14 @@ public class BybitExecutionData
 
     [JsonPropertyName("execTime")]
     public string ExecTime { get; set; } = string.Empty;
+
+    [JsonPropertyName("symbol")]
+    public string Symbol { get; set; } = string.Empty;
+
+    [JsonPropertyName("side")]
+    public string Side { get; set; } = string.Empty;
+
+    // Quantity still open on the order after this fill; "0" on the fill that completes it.
+    [JsonPropertyName("leavesQty")]
+    public string LeavesQty { get; set; } = string.Empty;
 }

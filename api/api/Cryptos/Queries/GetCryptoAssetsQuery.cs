@@ -1,11 +1,10 @@
-using api.Cache;
-using api.CoinMarketCap;
+using api.Cryptos.Models;
+using Microsoft.Extensions.Options;
 using api.CoinMarketCap.Service;
 using api.Cryptos.Dtos;
 using api.Data;
 using api.Models.Cryptos;
 using api.Shared;
-using Flurl.Http;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 
@@ -21,130 +20,82 @@ public record GetCryptoAssetsQuery : IRequest<PageList<UserCryptoAssetDto>>
     public int UserId { get; set; }
     public string SubAccountTag { get; set; } = string.Empty;
 }
+// Not cached: the account and its assets are read from the database on every request (cheap at this scale), so the
+// list is correct right after switching account, a trade or a sync. Only prices are shared, through IPriceService.
 public class GetCryptoAssetsQueryHandler : IRequestHandler<GetCryptoAssetsQuery, PageList<UserCryptoAssetDto>>
 {
-    private const decimal MinimumVisibleInvestedAmount = 0.10m;
-
+    private const int MaxPageSize = 50;
+    private readonly TransferCostPolicy _transferCostPolicy;
     private readonly DataContext _context;
-    private readonly ICoinMarketCapService _coinMarketCapService;
-    private readonly ILogger<GetCryptoAssetsQueryHandler> _logger;
-    private readonly ICacheService _cacheService;
+    private readonly IPriceService _priceService;
+
     public GetCryptoAssetsQueryHandler(DataContext context,
-                                        ICoinMarketCapService coinMarketCapService,
-                                        ILogger<GetCryptoAssetsQueryHandler> logger,
-                                        ICacheService cacheService)
+                                        IPriceService priceService,
+        IOptions<CostBasisSettings>? costBasisSettings = null)
     {
         _context = context;
-        _coinMarketCapService = coinMarketCapService;
-        _logger = logger;
-        _cacheService = cacheService;
+        _priceService = priceService;
+        _transferCostPolicy = costBasisSettings?.Value.TransferCostPolicy ?? TransferCostPolicy.Legacy;
     }
 
     public async Task<PageList<UserCryptoAssetDto>> Handle(GetCryptoAssetsQuery request, CancellationToken cancellationToken)
     {
-        var cacheKey = CacheKeyConstants.GenerateCryptoAssetsCacheKey(request.UserId.ToString(), request.AssetName ?? "", request.SortBy ?? "", request.SortOrder ?? "", request.HideZeroBalance);
-        var absoluteExpiration = TimeSpan.FromMinutes(1);
-        var cachedResults = await _cacheService.GetOrCreateAsync(cacheKey, async (ct) =>
+        IQueryable<Account> accounts = _context.Accounts
+            .AsNoTracking()
+            .AsSplitQuery()
+            .Include(x => x.AccountTransactions);
+        // Transaction history is only read under Proportional (balance without history); skip it otherwise.
+        accounts = _transferCostPolicy == TransferCostPolicy.Proportional
+            ? accounts.Include(x => x.CryptoAssets).ThenInclude(ca => ca.Transactions)
+            : accounts.Include(x => x.CryptoAssets);
+        var account = await accounts
+            .FirstOrDefaultAsync(x => x.IsSelected && x.UserId == request.UserId && !x.IsDeleted, cancellationToken);
+
+        if (account == null)
+            return PageList<UserCryptoAssetDto>.Empty();
+
+        var assets = account.CryptoAssets.AsEnumerable();
+        if (!string.IsNullOrEmpty(request.AssetName))
         {
-            var account = await _context.Accounts
-                .AsNoTracking()
-                .AsSplitQuery()
-                .Include(x => x.CryptoAssets)
-                .Include(x => x.AccountTransactions)
-                .FirstOrDefaultAsync(x => x.IsSelected && x.UserId == request.UserId && !x.IsDeleted, ct);
+            var assetName = request.AssetName.ToLower().Trim();
+            assets = assets.Where(x => x.CryptoCurrency.ToLower().Contains(assetName));
+        }
+        var filteredAssets = assets.ToList();
 
-            if (account == null)
+        var prices = await _priceService.GetPricesAsync(filteredAssets.Select(asset => asset.CoinMarketCapId), cancellationToken);
+
+        // The dust filter needs prices, so it runs after the price lookup (see CryptoAsset.IsVisibleWhenHidingDust).
+        var cryptoAssetDtos = filteredAssets
+            .Select(ca => (Asset: ca, Price: prices.PriceOf(ca.CoinMarketCapId)))
+            .Where(item => !request.HideZeroBalance || item.Asset.IsVisibleWhenHidingDust(item.Price))
+            .Select(item =>
             {
-                return PageList<UserCryptoAssetDto>.Empty();
-            }
+                var (ca, price) = item;
+                var costBasis = ca.GetCostBasis(price, _transferCostPolicy);
+                return new ViewMinimalCryptoAssetDto(
+                    Id: ca.Id,
+                    Symbol: ca.Symbol.ToLower(),
+                    PricePerUnit: price,
+                    Balance: ca.Balance,
+                    InvestedAmount: costBasis.Invested,
+                    CurrentWorth: ca.CurrentWorth(price),
+                    InvestmentGainLossValue: costBasis.GainLoss,
+                    InvestmentGainLossPercentage: costBasis.GainLossPercentage,
+                    CoinMarketCapId: ca.CoinMarketCapId,
+                    Image: ca.Symbol.ToLower());
+            });
 
-            var cryptoAssets = account.CryptoAssets.AsQueryable();
+        cryptoAssetDtos = !string.IsNullOrEmpty(request.SortBy) && request.SortOrder?.ToLower() == "asc"
+            ? cryptoAssetDtos.OrderBy(GetSortProperty(request))
+            : cryptoAssetDtos.OrderByDescending(GetSortProperty(request));
 
-            if (request.HideZeroBalance)
-            {
-                cryptoAssets = cryptoAssets.Where(x => x.HasMeaningfulInvestment(MinimumVisibleInvestedAmount));
-            }
+        request.PageSize = Math.Min(request.PageSize, MaxPageSize);
+        IEnumerable<UserCryptoAssetDto> result =
+        [
+            new UserCryptoAssetDto(account.Balance, account.Name, cryptoAssetDtos.ToList(), account.TotalDeposited(), account.Exchange == "Bybit")
+        ];
 
-            if (!string.IsNullOrEmpty(request.AssetName))
-            {
-                var assetName = request.AssetName.ToLower().Trim();
-                cryptoAssets = cryptoAssets.Where(x => x.CryptoCurrency.ToLower().Contains(assetName));
-            }
-
-            var filteredAssets = cryptoAssets.ToList();
-
-            GetQuoteResponse? cmpResponse = null;
-            if (cryptoAssets.Any())
-            {
-                try
-                {
-                    cmpResponse = await GetCryptosFromcoinMarketCap(cryptoAssets.ToList());
-                }
-                catch (FlurlHttpException ex)
-                {
-                    _logger.LogError(ex, "Error getting quotes from CoinMarketCap");
-                }
-            }
-
-            var cryptoAssetDtos = filteredAssets.Select(ca =>
-            new ViewMinimalCryptoAssetDto(
-                Id: ca.Id,
-                Symbol: ca.Symbol.ToLower(),
-                PricePerUnit: _coinMarketCapService.GetCryptoCurrencyPriceById(ca.CoinMarketCapId, cmpResponse),
-                Balance: ca.Balance,
-                InvestedAmount: ca.TotalInvested,
-                CurrentWorth: ca.CurrentWorth(_coinMarketCapService.GetCryptoCurrencyPriceById(ca.CoinMarketCapId, cmpResponse)),
-                InvestmentGainLossValue: ca.GetInvestmentGainLossValue(_coinMarketCapService.GetCryptoCurrencyPriceById(ca.CoinMarketCapId, cmpResponse)),
-                InvestmentGainLossPercentage: ca.GetInvestmentGainLossPercentage(_coinMarketCapService.GetCryptoCurrencyPriceById(ca.CoinMarketCapId, cmpResponse)),
-                CoinMarketCapId: ca.CoinMarketCapId,
-                Image: ca.Symbol.ToLower()
-            ));
-
-            if (!string.IsNullOrEmpty(request.SortBy) && request.SortOrder?.ToLower() == "asc")
-            {
-                cryptoAssetDtos = cryptoAssetDtos.OrderBy(GetSortProperty(request));
-            }
-            else
-            {
-                cryptoAssetDtos = cryptoAssetDtos.OrderByDescending(GetSortProperty(request));
-            }
-
-            int maxPageSize = 50;
-            request.PageSize = Math.Min(request.PageSize, maxPageSize);
-
-            IEnumerable<UserCryptoAssetDto> result;
-
-            if (!cryptoAssetDtos.Any())
-            {
-                result = [new UserCryptoAssetDto(account.Balance, account.Name, [], account.TotalDeposited(), account.Exchange == "Bybit")];
-            }
-            else
-            {
-                result =
-                [
-                    new UserCryptoAssetDto
-                    (
-                        account.Balance,
-                        account.Name,
-                        cryptoAssetDtos,
-                        account.TotalDeposited(),
-                        account.Exchange == "Bybit"
-                    )
-                ];
-            }
-
-            return PageList<UserCryptoAssetDto>.Create(result, request.Page, request.PageSize);
-        },
-        absoluteExpiration,
-        cancellationToken);
-
-        return cachedResults;
-    }
-
-    private async Task<GetQuoteResponse> GetCryptosFromcoinMarketCap(List<CryptoAsset> accountQuery)
-    {
-        string[] ids = accountQuery.Select(x => x.CoinMarketCapId.ToString()).ToArray();
-        return await _coinMarketCapService.GetQuotesByIds(ids);
+        return PageList<UserCryptoAssetDto>.Create(result, request.Page, request.PageSize);
     }
 
     private static Func<ViewMinimalCryptoAssetDto, object> GetSortProperty(GetCryptoAssetsQuery request) =>

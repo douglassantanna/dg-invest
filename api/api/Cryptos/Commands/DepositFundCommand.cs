@@ -1,4 +1,4 @@
-using api.Cache;
+using Microsoft.Extensions.Options;
 using api.Cryptos.Models;
 using api.Cryptos.TransactionStrategies.Contracts;
 using api.Data;
@@ -50,20 +50,20 @@ public class DepositFundCommandValidator : AbstractValidator<DepositFundCommand>
 
 public class DepositFundCommandHandler : IRequestHandler<DepositFundCommand, Response>
 {
+    private readonly TransferCostPolicy _transferCostPolicy;
     private readonly DataContext _context;
     private readonly ILogger<DepositFundCommandHandler> _logger;
     private readonly ITransactionService _transactionService;
-    private readonly ICacheService _cacheService;
     public DepositFundCommandHandler(
         ILogger<DepositFundCommandHandler> logger,
         ITransactionService transactionService,
         DataContext context,
-        ICacheService cacheService)
+        IOptions<CostBasisSettings>? costBasisSettings = null)
     {
         _logger = logger;
         _transactionService = transactionService;
         _context = context;
-        _cacheService = cacheService;
+        _transferCostPolicy = costBasisSettings?.Value.TransferCostPolicy ?? TransferCostPolicy.Legacy;
     }
 
     public async Task<Response> Handle(DepositFundCommand request, CancellationToken cancellationToken)
@@ -108,9 +108,6 @@ public class DepositFundCommandHandler : IRequestHandler<DepositFundCommand, Res
             _context.Accounts.Update(account);
             await _context.SaveChangesAsync(cancellationToken);
 
-            var cachedAccount = $"{CacheKeyConstants.UserAccountDetails}{request.UserId}";
-            _cacheService.Remove(cachedAccount);
-
             return new Response("Deposit added succesfully", true);
         }
         catch (Exception ex)
@@ -149,7 +146,7 @@ public class DepositFundCommandHandler : IRequestHandler<DepositFundCommand, Res
                 0
             );
 
-            cryptoAsset.AddTransaction(transferTx);
+            cryptoAsset.AddTransaction(transferTx, _transferCostPolicy);
 
             return new AccountTransaction(
                 date: date,

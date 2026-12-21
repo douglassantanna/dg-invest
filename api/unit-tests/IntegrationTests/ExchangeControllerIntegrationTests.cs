@@ -10,6 +10,8 @@ using api.Exchanges.Commands;
 using api.Exchanges.Models;
 using api.Exchanges.Services;
 using api.Users.Models;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace unit_tests.IntegrationTests;
@@ -92,7 +94,8 @@ public class ExchangeControllerIntegrationTests
                 .SingleAsync(transaction => transaction.ExchangeOrderId == "order-xrp-basic-buy-1");
             cryptoTransaction.Amount.Should().Be(3.80m);
             cryptoTransaction.Price.Should().Be(1.3153m);
-            account.Balance.Should().Be(95.00186m);
+            // Cash is reconciled to the fake Bybit wallet (100 USDT), not derived from the synced buy.
+            account.Balance.Should().Be(100m);
             (await context.AccountTransactions.CountAsync(transaction =>
                 EF.Property<int>(transaction, "AccountId") == accountId
                 && transaction.ExchangeTransactionId == "order-xrp-basic-buy-1")).Should().Be(1);
@@ -170,7 +173,8 @@ public class ExchangeControllerIntegrationTests
                 EF.Property<int>(transaction, "AccountId") == accountId
                 && (transaction.ExchangeTransactionId == firstOrder.OrderId
                     || transaction.ExchangeTransactionId == secondOrder.OrderId))).Should().Be(2);
-            (await context.Accounts.SingleAsync(account => account.Id == accountId)).Balance.Should().Be(90.00866m);
+            // Cash is reconciled to the fake Bybit wallet (100 USDT), not derived from the synced buy.
+            (await context.Accounts.SingleAsync(account => account.Id == accountId)).Balance.Should().Be(100m);
 
             using var client = _fixture.Factory.CreateAuthenticatedClient(userId);
             var response = await client.GetAsync($"/api/Exchange/{accountId}/transactions");
@@ -188,7 +192,7 @@ public class ExchangeControllerIntegrationTests
     }
 
     [Fact]
-    public async Task BybitOrderSync_WhenOrderFails_ShouldNotAdvanceCheckpoint()
+    public async Task BybitOrderSync_WhenOrderCannotBeImported_ShouldSkipItAdvanceCheckpointAndWarn()
     {
         var (userId, accountId) = await CreateExchangeSyncAccountAsync();
         _fixture.Factory.Bybit.OrderHistoryApiKey = $"integration-api-key-{userId}";
@@ -198,9 +202,11 @@ public class ExchangeControllerIntegrationTests
             "XRP",
             DateTime.UtcNow,
             new Quote(new USD(0, DateTime.UtcNow, 0)));
+        // An unparseable price can never be imported. It is skipped (logged as Failed) instead of blocking the
+        // account forever: the checkpoint advances and the sync status carries a warning.
         _fixture.Factory.Bybit.OrderHistory.Add(FilledOrder(
             "order-xrp-failure-1",
-            "1.3153",
+            "not-a-price",
             "2026-09-17T14:34:01Z"));
 
         try
@@ -210,7 +216,9 @@ public class ExchangeControllerIntegrationTests
             using var scope = _fixture.Factory.Services.CreateScope();
             var context = scope.ServiceProvider.GetRequiredService<DataContext>();
             var syncStatus = await context.SyncStatuses.SingleAsync(status => status.AccountId == accountId && status.ExchangeName == "Bybit");
-            syncStatus.LastSyncAt.Should().BeNull();
+            syncStatus.LastSyncAt.Should().NotBeNull();
+            syncStatus.Status.Should().Be("Connected");
+            syncStatus.LastErrorMessage.Should().StartWith("1 Bybit item(s) could not be imported");
             (await context.CryptoTransactions.CountAsync(transaction =>
                 transaction.ExchangeOrderId == "order-xrp-failure-1")).Should().Be(0);
         }
@@ -267,7 +275,8 @@ public class ExchangeControllerIntegrationTests
             cryptoTransaction.FeeQuoteValue.Should().Be(0.01m);
             cryptoTransaction.ExchangeExecutionId.Should().Be("execution-xrp-fee-1");
             accountTransaction.FeeQuoteValue.Should().Be(0.01m);
-            account.Balance.Should().Be(94.99186m);
+            // Cash is reconciled to the fake Bybit wallet (100 USDT), not derived from the synced buy.
+            account.Balance.Should().Be(100m);
         }
         finally
         {
@@ -345,7 +354,7 @@ public class ExchangeControllerIntegrationTests
             var status = await context.SyncStatuses.SingleAsync(candidate => candidate.AccountId == accountId);
             status.Status.Should().Be("Error");
             status.ErrorCount.Should().Be(1);
-            status.LastErrorMessage.Should().Contain("API key is invalid");
+            status.LastErrorMessage.Should().Contain("[Bybit 10003]");
             status.LastSyncAt.Should().BeNull();
         }
         finally
@@ -460,12 +469,15 @@ public class ExchangeControllerIntegrationTests
         int disconnectedAccountId;
         int disabledIntegrationAccountId;
         int awaitingFirstSyncAccountId;
+        int withoutKeyAccountId;
         using (var scope = _fixture.Factory.Services.CreateScope())
         {
             var context = scope.ServiceProvider.GetRequiredService<DataContext>();
             var bybitIntegration = new ExchangeIntegration(userId, "Bybit");
             bybitIntegration.MarkConfigured();
             bybitIntegration.MarkEnabled();
+            // A sync cycle has succeeded, as in STAGE: the integration is Healthy.
+            bybitIntegration.MarkSyncCycleSucceeded(DateTime.UtcNow);
             var disabledGeminiIntegration = new ExchangeIntegration(userId, "Gemini");
             disabledGeminiIntegration.MarkConfigured();
             disabledGeminiIntegration.MarkDisabled();
@@ -477,8 +489,9 @@ public class ExchangeControllerIntegrationTests
             var disconnected = new Account("Bybit disconnected", userId, EAccountType.Exchange, "Bybit", "disconnected-uid");
             var disabledIntegrationAccount = new Account("Gemini disabled", userId, EAccountType.Exchange, "Gemini", "disabled-uid");
             var awaitingFirstSync = new Account("Bybit awaiting first sync", userId, EAccountType.Exchange, "Bybit", "first-sync-uid");
+            var withoutKey = new Account("Bybit without key", userId, EAccountType.Exchange, "Bybit", "no-key-uid");
             disconnected.Disable();
-            context.AddRange(bybitIntegration, disabledGeminiIntegration, connected, paused, needsAttention, unconfigured, disconnected, disabledIntegrationAccount, awaitingFirstSync);
+            context.AddRange(bybitIntegration, disabledGeminiIntegration, connected, paused, needsAttention, unconfigured, disconnected, disabledIntegrationAccount, awaitingFirstSync, withoutKey);
             await context.SaveChangesAsync();
             connectedAccountId = connected.Id;
             pausedAccountId = paused.Id;
@@ -487,6 +500,7 @@ public class ExchangeControllerIntegrationTests
             disconnectedAccountId = disconnected.Id;
             disabledIntegrationAccountId = disabledIntegrationAccount.Id;
             awaitingFirstSyncAccountId = awaitingFirstSync.Id;
+            withoutKeyAccountId = withoutKey.Id;
 
             var connectedStatus = new SyncStatus(userId, connected.Id, "Bybit");
             connectedStatus.EnableForCredentials();
@@ -499,7 +513,10 @@ public class ExchangeControllerIntegrationTests
             errorStatus.MarkError("Temporary connection error");
             var firstSyncStatus = new SyncStatus(userId, awaitingFirstSync.Id, "Bybit");
             firstSyncStatus.EnableForCredentials();
-            context.SyncStatuses.AddRange(connectedStatus, pausedStatus, errorStatus, firstSyncStatus);
+            // Discovered sub-account whose key was never saved: the sync marks it NotConfigured.
+            var withoutKeyStatus = new SyncStatus(userId, withoutKey.Id, "Bybit");
+            withoutKeyStatus.MarkNotConfigured();
+            context.SyncStatuses.AddRange(connectedStatus, pausedStatus, errorStatus, firstSyncStatus, withoutKeyStatus);
             await context.SaveChangesAsync();
         }
 
@@ -523,6 +540,8 @@ public class ExchangeControllerIntegrationTests
         accounts[disconnectedAccountId].GetProperty("accountName").GetString().Should().Be("Bybit disconnected");
         accounts[disabledIntegrationAccountId].GetProperty("healthStatus").GetString().Should().Be("Paused");
         accounts[awaitingFirstSyncAccountId].GetProperty("healthStatus").GetString().Should().Be("Disconnected");
+        // A healthy integration must not make an account without a key look connected.
+        accounts[withoutKeyAccountId].GetProperty("healthStatus").GetString().Should().Be("NotConfigured");
 
         var selectExchangeAccount = await client.PostAsJsonAsync("/api/Account/select-account", new { accountId = connectedAccountId });
         selectExchangeAccount.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -617,7 +636,6 @@ public class ExchangeControllerIntegrationTests
             accountId = exchangeAccountId,
             apiKey = "sub-api-key",
             apiSecret = "sub-api-secret",
-            webhookSecret = "sub-webhook-secret",
         });
         saveSubaccountCredentials.StatusCode.Should().Be(HttpStatusCode.OK);
 
@@ -703,7 +721,6 @@ public class ExchangeControllerIntegrationTests
             accountId,
             apiKey = "account-api-key",
             apiSecret = "account-api-secret",
-            webhookSecret = "account-webhook-secret",
         });
         saveAccountCredentials.StatusCode.Should().Be(HttpStatusCode.OK);
         (await saveAccountCredentials.Content.ReadAsStringAsync()).Should().NotContain("account-api-secret");
@@ -731,7 +748,6 @@ public class ExchangeControllerIntegrationTests
         connectionGroupsPayload.Should().Contain("\"subaccounts\":[]");
         connectionGroupsPayload.Should().NotContain("Integration subaccount");
         (await _fixture.Factory.KeyVault.GetSecretAsync(BybitCredentialKeys.LegacyIntegrationKey(userId, "api-key"))).Should().Be(string.Empty);
-        (await _fixture.Factory.KeyVault.GetSecretAsync(BybitCredentialKeys.LegacyAccountKey(userId, accountId, "webhook-secret"))).Should().Be(string.Empty);
     }
 
     [Fact]
@@ -1243,7 +1259,6 @@ public class ExchangeControllerIntegrationTests
             name = "Credential status account",
             apiKey = "api-key",
             apiSecret = "api-secret",
-            webhookSecret = "webhook-secret",
         });
         save.StatusCode.Should().Be(HttpStatusCode.OK);
 
@@ -1268,7 +1283,6 @@ public class ExchangeControllerIntegrationTests
 
         await _fixture.Factory.KeyVault.DeleteSecretAsync(SaveBybitCredentialsCommandHandler.BuildKey(userId, accountId, "api-key"));
         await _fixture.Factory.KeyVault.DeleteSecretAsync(SaveBybitCredentialsCommandHandler.BuildKey(userId, accountId, "api-secret"));
-        await _fixture.Factory.KeyVault.DeleteSecretAsync(SaveBybitCredentialsCommandHandler.BuildKey(userId, accountId, "webhook-secret"));
 
         foreach (var endpoint in endpoints)
             (await client.GetAsync(endpoint)).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -1296,7 +1310,6 @@ public class ExchangeControllerIntegrationTests
             bybitUid = "legacy-uid-001",
             apiKey = "account-api-key",
             apiSecret = "account-api-secret",
-            webhookSecret = "account-webhook-secret",
         });
 
         integration.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -1320,7 +1333,7 @@ public class ExchangeControllerIntegrationTests
         {
             var response = endpoint.EndsWith("integration-credentials", StringComparison.Ordinal)
                 ? await client.PostAsJsonAsync(endpoint, new { apiKey = "api-key", apiSecret = "api-secret" })
-                : await client.PostAsJsonAsync(endpoint, new { accountId = 0, subaccountTag = "Unavailable account", bybitUid = "unavailable-uid", apiKey = "api-key", apiSecret = "api-secret", webhookSecret = "" });
+                : await client.PostAsJsonAsync(endpoint, new { accountId = 0, subaccountTag = "Unavailable account", bybitUid = "unavailable-uid", apiKey = "api-key", apiSecret = "api-secret" });
 
             response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
             var payload = await response.Content.ReadAsStringAsync();
@@ -1345,7 +1358,7 @@ public class ExchangeControllerIntegrationTests
         {
             var response = endpoint.EndsWith("integration-credentials", StringComparison.Ordinal)
                 ? await client.PostAsJsonAsync(endpoint, new { apiKey = "api-key", apiSecret = "api-secret" })
-                : await client.PostAsJsonAsync(endpoint, new { accountId = 0, subaccountTag = "Pending account", bybitUid = "pending-uid", apiKey = "api-key", apiSecret = "api-secret", webhookSecret = "webhook-secret" });
+                : await client.PostAsJsonAsync(endpoint, new { accountId = 0, subaccountTag = "Pending account", bybitUid = "pending-uid", apiKey = "api-key", apiSecret = "api-secret" });
 
             var body = await response.Content.ReadAsStringAsync();
             response.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
@@ -1400,7 +1413,7 @@ public class ExchangeControllerIntegrationTests
         var (userId, mainAccountId) = await _fixture.CreateUserAsync();
         using var client = _fixture.Factory.CreateAuthenticatedClient(userId);
 
-        (await client.PostAsJsonAsync("/api/Exchange/bybit/credentials", new { accountId = mainAccountId, apiKey = "key", apiSecret = "secret", webhookSecret = "" }))
+        (await client.PostAsJsonAsync("/api/Exchange/bybit/credentials", new { accountId = mainAccountId, apiKey = "key", apiSecret = "secret" }))
             .StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await client.PostAsync($"/api/Exchange/bybit/test-connection/{mainAccountId}", null)).StatusCode.Should().Be(HttpStatusCode.NotFound);
         (await client.PostAsync($"/api/Exchange/bybit/toggle/{mainAccountId}", null)).StatusCode.Should().Be(HttpStatusCode.BadRequest);
@@ -1464,6 +1477,22 @@ public class ExchangeControllerIntegrationTests
     {
         using var client = _fixture.Factory.CreateClient();
         client.DefaultRequestHeaders.Add("X-Migration-Token", "invalid-token");
+
+        (await client.PostAsync("/api/Migrations/run", null)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task RunMigrations_RejectsUnresolvedKeyVaultReferenceAsToken()
+    {
+        const string unresolvedKeyVaultReference = "@Microsoft.KeyVault(SecretUri=https://example.vault.azure.net/secrets/MigrationToken)";
+        using var factory = _fixture.Factory.WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Migrations:RemoteTriggerEnabled"] = "true",
+                ["Migrations:RemoteTriggerToken"] = unresolvedKeyVaultReference
+            })));
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Migration-Token", unresolvedKeyVaultReference);
 
         (await client.PostAsync("/api/Migrations/run", null)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }

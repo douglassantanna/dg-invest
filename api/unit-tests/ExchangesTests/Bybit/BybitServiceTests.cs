@@ -21,121 +21,6 @@ public class BybitServiceTests
     }
 
     [Fact]
-    public void ValidateWebhookSignature_WithValidSignature_ShouldReturnTrue()
-    {
-        var secret = "test-webhook-secret";
-        var timestamp = "1700000000000";
-        var body = @"{""topic"":""order"",""data"":[]}";
-        var payload = $"{timestamp}{body}";
-        var keyBytes = Encoding.UTF8.GetBytes(secret);
-        var payloadBytes = Encoding.UTF8.GetBytes(payload);
-        using var hmac = new HMACSHA256(keyBytes);
-        var hashBytes = hmac.ComputeHash(payloadBytes);
-        var expectedSig = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var result = _sut.ValidateWebhookSignature(body, expectedSig, timestamp, secret);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public void ValidateWebhookSignature_WithInvalidSignature_ShouldReturnFalse()
-    {
-        var result = _sut.ValidateWebhookSignature(
-            rawBody: "{}",
-            signature: "invalid-signature",
-            timestamp: "1700000000000",
-            webhookSecret: "secret");
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public void ValidateWebhookSignature_WithWrongSecret_ShouldReturnFalse()
-    {
-        var secret = "real-secret";
-        var timestamp = "1700000000000";
-        var body = @"{""topic"":""order""}";
-        var payload = $"{timestamp}{body}";
-        var keyBytes = Encoding.UTF8.GetBytes(secret);
-        var payloadBytes = Encoding.UTF8.GetBytes(payload);
-        using var hmac = new HMACSHA256(keyBytes);
-        var hashBytes = hmac.ComputeHash(payloadBytes);
-        var realSig = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var result = _sut.ValidateWebhookSignature(body, realSig, timestamp, "wrong-secret");
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public void ValidateWebhookSignature_WithDifferentTimestamp_ShouldReturnFalse()
-    {
-        var secret = "secret";
-        var timestamp = "1700000000000";
-        var body = @"{""topic"":""order""}";
-        var payload = $"{timestamp}{body}";
-        var keyBytes = Encoding.UTF8.GetBytes(secret);
-        var payloadBytes = Encoding.UTF8.GetBytes(payload);
-        using var hmac = new HMACSHA256(keyBytes);
-        var hashBytes = hmac.ComputeHash(payloadBytes);
-        var sig = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var result = _sut.ValidateWebhookSignature(body, sig, "1700000000001", secret);
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public void ValidateWebhookSignature_WithTamperedBody_ShouldReturnFalse()
-    {
-        var secret = "secret";
-        var timestamp = "1700000000000";
-        var body = @"{""topic"":""order""}";
-        var payload = $"{timestamp}{body}";
-        var keyBytes = Encoding.UTF8.GetBytes(secret);
-        var payloadBytes = Encoding.UTF8.GetBytes(payload);
-        using var hmac = new HMACSHA256(keyBytes);
-        var hashBytes = hmac.ComputeHash(payloadBytes);
-        var sig = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var result = _sut.ValidateWebhookSignature(@"{""topic"":""something-else""}", sig, timestamp, secret);
-
-        result.Should().BeFalse();
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData(" ")]
-    [InlineData(null)]
-    public void ValidateWebhookSignature_WithEmptySignature_ShouldReturnFalse(string? signature)
-    {
-        var result = _sut.ValidateWebhookSignature("{}", signature ?? string.Empty, "1700000000000", "secret");
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public void ValidateWebhookSignature_WithCaseInsensitiveSignature_ShouldMatch()
-    {
-        var secret = "secret";
-        var timestamp = "1700000000000";
-        var body = @"{""topic"":""order""}";
-        var payload = $"{timestamp}{body}";
-        var keyBytes = Encoding.UTF8.GetBytes(secret);
-        var payloadBytes = Encoding.UTF8.GetBytes(payload);
-        using var hmac = new HMACSHA256(keyBytes);
-        var hashBytes = hmac.ComputeHash(payloadBytes);
-        var expectedSig = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-        var resultUpper = _sut.ValidateWebhookSignature(body, expectedSig.ToUpperInvariant(), timestamp, secret);
-        var resultLower = _sut.ValidateWebhookSignature(body, expectedSig.ToLowerInvariant(), timestamp, secret);
-
-        resultUpper.Should().BeTrue();
-        resultLower.Should().BeTrue();
-    }
-
-    [Fact]
     public async Task TestConnectionAsync_WhenBybitReturnsNonzeroRetCode_ShouldThrowBybitApiException()
     {
         using var httpTest = new HttpTest();
@@ -159,6 +44,92 @@ public class BybitServiceTests
             _sut.TestConnectionAsync("api-key", "api-secret"));
 
         exception.Endpoint.Should().Be("/v5/account/info");
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(429)]
+    public async Task GetOrderHistoryAsync_WhenBybitRateLimits_ShouldThrowRateLimitException(int statusCode)
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWith("rate limited", statusCode);
+
+        var exception = await Assert.ThrowsAsync<BybitRateLimitException>(() =>
+            _sut.GetOrderHistoryAsync("api-key", "api-secret"));
+
+        exception.StatusCode.Should().Be(statusCode);
+        exception.Endpoint.Should().Be("/v5/order/history");
+    }
+
+    [Fact]
+    public async Task TestConnectionAsync_WhenBybitRateLimits_ShouldThrowRateLimitExceptionNotReportABadKey()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWith("rate limited", 429);
+
+        await Assert.ThrowsAsync<BybitRateLimitException>(() => _sut.TestConnectionAsync("api-key", "api-secret"));
+    }
+
+    [Fact]
+    public async Task GetExecutionsAsync_RequestsSpotFillsInTheWindowAndFetchesAllPages()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = new[] { new { orderId = "o-1", execId = "e-1" } }, nextPageCursor = "next" } })
+            .RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = new[] { new { orderId = "o-2", execId = "e-2" } }, nextPageCursor = "" } });
+
+        var fills = await _sut.GetExecutionsAsync("api-key", "api-secret", BybitRegion.Global, 1000, 2000);
+
+        fills.Select(fill => fill.ExecId).Should().Equal("e-1", "e-2");
+        httpTest.ShouldHaveCalled("https://api.bybit.com/v5/execution/list")
+            .WithQueryParam("category", "spot")
+            .WithQueryParam("startTime", 1000)
+            .WithQueryParam("endTime", 2000)
+            .WithQueryParam("limit", 100);
+        httpTest.ShouldHaveCalled("https://api.bybit.com/v5/execution/list").WithQueryParam("cursor", "next");
+    }
+
+    [Fact]
+    public async Task GetOpenOrdersAsync_ListsOpenSpotOrdersAcrossPages()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = new[] { new { orderId = "o-1" } }, nextPageCursor = "next" } })
+            .RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = new[] { new { orderId = "o-2" } }, nextPageCursor = "" } });
+
+        var orders = await _sut.GetOpenOrdersAsync("api-key", "api-secret", BybitRegion.Global);
+
+        orders.Select(order => order.OrderId).Should().Equal("o-1", "o-2");
+        httpTest.ShouldHaveCalled("https://api.bybit.com/v5/order/realtime")
+            .WithQueryParam("category", "spot")
+            .WithQueryParam("openOnly", 0)
+            .WithQueryParam("limit", 50);
+    }
+
+    [Fact]
+    public async Task GetOrderAsync_LooksTheOrderUpByIdAndReturnsNullWhenBybitHasNoMatch()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = new[] { new { orderId = "o-1", orderStatus = "PartiallyFilledCanceled" } } } })
+            .RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = Array.Empty<object>() } });
+
+        var found = await _sut.GetOrderAsync("api-key", "api-secret", BybitRegion.Global, "o-1");
+        var missing = await _sut.GetOrderAsync("api-key", "api-secret", BybitRegion.Global, "o-9");
+
+        found!.OrderStatus.Should().Be("PartiallyFilledCanceled");
+        missing.Should().BeNull();
+        httpTest.ShouldHaveCalled("https://api.bybit.com/v5/order/realtime")
+            .WithQueryParam("category", "spot")
+            .WithQueryParam("orderId", "o-1");
+    }
+
+    [Fact]
+    public async Task PrivateRequests_UseATwentySecondTimeout()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new { retCode = 0, retMsg = "OK", result = new { list = Array.Empty<object>() } });
+
+        await _sut.GetOrderHistoryAsync("api-key", "api-secret");
+
+        httpTest.CallLog.Should().ContainSingle().Which.Request.Settings.Timeout.Should().Be(TimeSpan.FromSeconds(20));
     }
 
     [Fact]

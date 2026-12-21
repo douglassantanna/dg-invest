@@ -1,4 +1,4 @@
-using api.Cache;
+using Microsoft.Extensions.Options;
 using api.Cryptos.Models;
 using api.Cryptos.TransactionStrategies.Contracts;
 using api.Data;
@@ -50,21 +50,21 @@ public class WithdrawFundCommandValidator : AbstractValidator<WithdrawFundComman
 
 public class WithdrawFundCommandHandler : IRequestHandler<WithdrawFundCommand, Response>
 {
+    private readonly TransferCostPolicy _transferCostPolicy;
     private readonly ITransactionService _transactionService;
     private readonly ILogger<WithdrawFundCommandHandler> _logger;
     private readonly DataContext _context;
-    private readonly ICacheService _cacheService;
 
     public WithdrawFundCommandHandler(
         ILogger<WithdrawFundCommandHandler> logger,
         ITransactionService transactionService,
         DataContext context,
-        ICacheService cacheService)
+        IOptions<CostBasisSettings>? costBasisSettings = null)
     {
         _logger = logger;
         _transactionService = transactionService;
         _context = context;
-        _cacheService = cacheService;
+        _transferCostPolicy = costBasisSettings?.Value.TransferCostPolicy ?? TransferCostPolicy.Legacy;
     }
 
     public async Task<Response> Handle(WithdrawFundCommand request, CancellationToken cancellationToken)
@@ -111,7 +111,7 @@ public class WithdrawFundCommandHandler : IRequestHandler<WithdrawFundCommand, R
                     0
                 );
 
-                cryptoAsset.AddTransaction(transferTx);
+                cryptoAsset.AddTransaction(transferTx, _transferCostPolicy);
 
                 var accountTransaction = new AccountTransaction(
                     date: date,
@@ -149,9 +149,6 @@ public class WithdrawFundCommandHandler : IRequestHandler<WithdrawFundCommand, R
 
             _context.Accounts.Update(account);
             await _context.SaveChangesAsync(cancellationToken);
-
-            var cachedAccount = $"{CacheKeyConstants.UserAccountDetails}{request.UserId}";
-            _cacheService.Remove(cachedAccount);
 
             return new Response("Withdraw succesfully", true);
         }

@@ -9,24 +9,15 @@ public static class BybitCashBalance
 
     public static bool IsCashCoin(string symbol) => CashCoinSet.Contains(symbol);
 
-    public static decimal SumStablecoinCash(BybitWalletBalanceResponse wallet)
-    {
-        var account = wallet.Result.List.FirstOrDefault();
-        if (account is null)
-            return 0;
-
-        return account.Coin
-            .Where(coin => CashCoinSet.Contains(coin.Coin))
-            .Sum(coin => ParseAmount(string.IsNullOrWhiteSpace(coin.AvailableBalance) ? coin.WalletBalance : coin.AvailableBalance));
-    }
-
     public static decimal FromAccountCoinBalance(BybitAccountCoinBalanceResponse response)
     {
         return ParseAccountCoinBalance(response.Result.Balance);
     }
 
+    // The wallet balance is what the account owns, including funds locked in open orders; the transferable balance
+    // excludes them and would make cash (or a coin) drop whenever a limit order is open.
     public static decimal ParseAccountCoinBalance(BybitAccountCoinBalance balance)
-        => ParseAmount(string.IsNullOrWhiteSpace(balance.TransferBalance) ? balance.WalletBalance : balance.TransferBalance);
+        => ParseAmount(string.IsNullOrWhiteSpace(balance.WalletBalance) ? balance.TransferBalance : balance.WalletBalance);
 
     public static IReadOnlyDictionary<string, decimal> SumWalletBalances(
         IEnumerable<BybitWalletBalanceResponse> responses)

@@ -18,8 +18,7 @@ public record ViewMinimalCryptoAssetDto(int Id,
 public record ViewCryptoAssetDto(int Id,
                                  ViewCryptoInformation CryptoInformation,
                                  List<CryptoAssetData> CryptoAssetData,
-                                 IReadOnlyCollection<ViewCryptoTransactionDto> Transactions,
-                                 IReadOnlyCollection<ViewAddressDto> Addresses);
+                                 IReadOnlyCollection<ViewCryptoTransactionDto> Transactions);
 
 public record ViewCryptoDataDto(int Id, List<CryptoAssetData> CryptoAssetData);
 
@@ -32,12 +31,12 @@ public record ViewCryptoTransactionDto(int Id,
                                        decimal PercentDifference,
                                        decimal Fee);
 
-public record ViewAddressDto(int Id,
-                             string AddressName,
-                             string AddressValue);
-
 public record ViewCryptoInformation(string Symbol,
                                     int CoinMarketCapId);
 
-public record CryptoAssetData(string Title, decimal Value, decimal? Percent = null);
+public record CryptoAssetData(string Title, decimal Value, decimal? Percent = null)
+{
+    // Card shown when Bybit holds more of the coin than recorded transactions explain. The web app matches this title.
+    public const string WithoutHistoryTitle = "Without history";
+}
 public record ViewCryptoDto(int Id, string Symbol, string Name, string Image, int CoinMarketCapId);

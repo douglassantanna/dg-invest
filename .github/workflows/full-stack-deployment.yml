@@ -5,23 +5,39 @@ on:
     inputs:
       environment:
         description: "Environment to deploy"
-        type: environment
+        type: choice
         required: true
+        options:
+          - staging
+          - production
 
 concurrency:
   group: full-stack-deployment-${{ github.event.inputs.environment }}
   cancel-in-progress: false
 
 jobs:
+  # The only manual approval. Required reviewers live on the <env>-approval environments;
+  # the staging/production environments that hold secrets have no reviewers, so later jobs don't ask again.
+  approve:
+    name: Approve ${{ github.event.inputs.environment }} deployment
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event.inputs.environment }}-approval
+
+    steps:
+      - name: Record approval
+        run: echo "Deployment to ${{ github.event.inputs.environment }} approved for ${{ github.sha }}."
+
   build_backend:
     name: Build Backend
     runs-on: ubuntu-latest
+    needs: approve
     env:
       AZURE_WEBAPP_PACKAGE_PATH: "api/api/api.csproj"
       SOLUTION: "api/dg-invest.api.sln"
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up .NET Core
         uses: actions/setup-dotnet@v4
@@ -48,7 +64,7 @@ jobs:
       name: ${{ github.event.inputs.environment }}
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
           lfs: false
@@ -63,6 +79,15 @@ jobs:
       - name: Install dependencies
         working-directory: ./web-app
         run: npm install
+
+      # Inject environment-specific API URL from GitHub Environment variable
+      - name: Configure API URL
+        working-directory: ./web-app
+        env:
+          AZURE_API_BASE_URL: ${{ vars.AZURE_API_BASE_URL }}
+        run: |
+          lower_env=$(echo "${{ github.event.inputs.environment }}" | tr '[:upper:]' '[:lower:]')
+          node scripts/set-api-url.mjs "$lower_env" "$AZURE_API_BASE_URL"
 
       # Build the Angular app
       - name: Build Angular app
@@ -84,7 +109,7 @@ jobs:
     needs: build_backend
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up .NET Core
         uses: actions/setup-dotnet@v4
@@ -109,11 +134,6 @@ jobs:
       name: ${{ github.event.inputs.environment }}
 
     steps:
-      - name: Wait for Approval
-        run: echo "Approval needed before deploying to production"
-        id: approval
-        if: ${{ github.event.inputs.approve == 'approved' }}
-
       - name: Download artifact from build job
         uses: actions/download-artifact@v4
         with:
@@ -162,7 +182,17 @@ jobs:
         with:
           name: .functions-app
 
-      - name: Deploy to Azure Function App
+      - name: Deploy to Azure Function App (Flex Consumption)
+        if: ${{ github.event.inputs.environment == 'staging' }}
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ secrets.AZURE_FUNCTION_NAME }}
+          package: .
+          publish-profile: ${{ secrets.AZURE_FUNCTION_APP_TOKEN }}
+          sku: flexconsumption
+
+      - name: Deploy to Azure Function App (Consumption)
+        if: ${{ github.event.inputs.environment == 'production' }}
         uses: Azure/functions-action@v1
         with:
           app-name: ${{ secrets.AZURE_FUNCTION_NAME }}

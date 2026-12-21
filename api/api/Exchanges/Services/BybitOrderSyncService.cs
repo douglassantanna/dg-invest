@@ -1,6 +1,5 @@
 using api.AzureStorage;
 using api.AzureStorage.Blob;
-using api.Cache;
 using api.CoinMarketCap.Service;
 using api.Cryptos.Models;
 using api.Cryptos.TransactionStrategies.Contracts;
@@ -16,6 +15,7 @@ namespace api.Exchanges.Services;
 
 public class BybitOrderSyncService : IBybitOrderSyncService
 {
+    private readonly TransferCostPolicy _transferCostPolicy;
     private List<string>? _knownQuoteCurrencies;
 
     private readonly ICoinMarketCapService _coinMarketCapService;
@@ -24,7 +24,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
     private readonly AzureStorageSettings _storageSettings;
     private readonly DataContext _context;
     private readonly ILogger<BybitOrderSyncService> _logger;
-    private readonly ICacheService _cacheService;
+    private readonly IBybitService? _bybitService;
 
     public BybitOrderSyncService(
         ICoinMarketCapService coinMarketCapService,
@@ -33,15 +33,17 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         IOptions<AzureStorageSettings> storageSettings,
         DataContext context,
         ILogger<BybitOrderSyncService> logger,
-        ICacheService cacheService)
+        IOptions<CostBasisSettings>? costBasisSettings = null,
+        IBybitService? bybitService = null)
     {
+        _bybitService = bybitService;
         _coinMarketCapService = coinMarketCapService;
         _transactionService = transactionService;
         _blobStorageService = blobStorageService;
         _storageSettings = storageSettings.Value;
         _context = context;
         _logger = logger;
-        _cacheService = cacheService;
+        _transferCostPolicy = costBasisSettings?.Value.TransferCostPolicy ?? TransferCostPolicy.Legacy;
     }
 
     public Task<bool> ProcessOrderAsync(BybitOrderData order, Account account, int userId, string importSource, CancellationToken cancellationToken)
@@ -70,11 +72,22 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             .AnyAsync(asset => EF.Property<int>(asset, "AccountId") == account.Id, cancellationToken);
         if (alreadyProcessed)
         {
-            if (TryParseOrderValues(order, out var existingPrice, out _, out _))
+            // Null executions: the caller did not fetch them because the stored fee is already final.
+            if (executions is not null && TryParseOrderValues(order, out var existingPrice, out _, out _))
                 await ReconcileExistingOrderFeeAsync(order, account, baseSymbol, existingPrice, executions, cancellationToken, applyCashBalance);
             _logger.LogInformation("Bybit sync: order {OrderId} already saved, skipping", order.OrderId);
             await WriteSyncLogAsync(order, baseSymbol, userId, account.Id, "Duplicate", null, importSource, logId, cancellationToken);
             return true;
+        }
+
+        // Only USD-quoted pairs are supported: a BTCBRL or ETHBTC price is in BRL or BTC, and storing it as USD would
+        // distort cost and gains. Such orders are logged as not imported and counted as skipped.
+        if (!IsUsdQuoted(order.Symbol))
+        {
+            _logger.LogWarning("Bybit sync: order {OrderId} ({Symbol}) is not quoted in USDT/USDC/USD; not imported", order.OrderId, order.Symbol);
+            await WriteSyncLogAsync(order, baseSymbol, userId, account.Id, "Failed",
+                $"Not imported: {order.Symbol} is not quoted in USDT, USDC or USD", importSource, logId, cancellationToken);
+            return false;
         }
 
         if (!TryParseOrderValues(order, out var price, out var qty, out _))
@@ -127,20 +140,19 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             : RecordWithoutCashMutation(account, accountTx);
         if (!result.IsSuccess)
         {
-            _logger.LogDebug("Bybit sync: transaction strategy failed for order {OrderId}: {Message}", order.OrderId, result.Message);
+            _logger.LogWarning("Bybit sync: transaction strategy failed for order {OrderId} ({Symbol}): {Message}", order.OrderId, baseSymbol, result.Message);
             await WriteSyncLogAsync(order, baseSymbol, userId, account.Id, "Failed", result.Message, importSource, logId, cancellationToken);
             return false;
         }
 
         if (applyCashBalance)
-            cryptoAsset.AddTransaction(cryptoTx);
+            cryptoAsset.AddTransaction(cryptoTx, _transferCostPolicy);
         else
-            cryptoAsset.AddHistoricalTransaction(cryptoTx);
+            cryptoAsset.AddHistoricalTransaction(cryptoTx, _transferCostPolicy);
 
         await WriteSyncLogAsync(order, baseSymbol, userId, account.Id, "Success", null, importSource, logId, cancellationToken);
         _logger.LogInformation("Bybit sync: saved order {OrderId} ({Side} {Qty} {Symbol} @ {Price})", order.OrderId, order.Side, qty, baseSymbol, price);
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
@@ -151,6 +163,14 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         _logger.LogInformation("Bybit sync: processing deposit {TxId} (Coin: {Coin}, Amount: {Amount}, Status: {Status})",
             deposit.TxId, deposit.Coin, deposit.Amount, deposit.Status);
 
+        var depositKey = DepositKey(deposit);
+        if (depositKey is null)
+        {
+            _logger.LogWarning("Bybit sync: deposit without txID or id for account {AccountId} cannot be deduplicated; skipped", account.Id);
+            await WriteDepositWithdrawalSyncLogAsync(deposit, symbol, userId, account.Id, "Failed", "Deposit has no txID or id", "BybitDeposit", logId, cancellationToken);
+            return false;
+        }
+
         if (!TryParseDepositWithdrawalAmount(deposit, out var amount))
         {
             _logger.LogDebug("Bybit sync: could not parse amount for deposit {TxId}", deposit.TxId);
@@ -159,7 +179,8 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         }
 
         var existingTx = await _context.AccountTransactions
-            .FirstOrDefaultAsync(t => t.ExchangeTransactionId == deposit.TxId, cancellationToken);
+            .FirstOrDefaultAsync(t => t.ExchangeTransactionId == depositKey
+                && EF.Property<int?>(t, "AccountId") == account.Id, cancellationToken);
         if (existingTx != null)
         {
             if (existingTx.ExchangeStatus != deposit.Status)
@@ -192,7 +213,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
 
         var successAt = ParseExchangeDate(deposit.SuccessAt);
 
-        var depositPrice = await GetMarketPriceAsync(symbol, cancellationToken);
+        var depositPrice = await GetPriceAtAsync(symbol, successAt, cancellationToken);
 
         var depositCryptoTx = new CryptoTransaction(
             amount,
@@ -203,9 +224,9 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             0);
 
         if (applyCashBalance)
-            cryptoAsset.AddTransaction(depositCryptoTx);
+            cryptoAsset.AddTransaction(depositCryptoTx, _transferCostPolicy);
         else
-            cryptoAsset.AddHistoricalTransaction(depositCryptoTx);
+            cryptoAsset.AddHistoricalTransaction(depositCryptoTx, _transferCostPolicy);
 
         var accountTx = new AccountTransaction(
             date: successAt,
@@ -217,7 +238,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             cryptoAssetId: cryptoAsset.Id,
             cryptoAsset: cryptoAsset,
             fee: 0,
-            exchangeTransactionId: deposit.TxId,
+            exchangeTransactionId: DepositKey(deposit),
             exchangeStatus: deposit.Status);
 
         var result = applyCashBalance
@@ -233,7 +254,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         await WriteDepositWithdrawalSyncLogAsync(deposit, symbol, userId, account.Id, "Success", null, "BybitDeposit", logId, cancellationToken);
         _logger.LogInformation("Bybit sync: saved deposit {TxId} ({Amount} {Symbol}, Status: {Status})", deposit.TxId, amount, symbol, deposit.Status);
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
@@ -243,6 +263,14 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         var symbol = withdrawal.Coin;
         _logger.LogInformation("Bybit sync: processing withdrawal {TxId} (Coin: {Coin}, Amount: {Amount}, Status: {Status})",
             withdrawal.TxId, withdrawal.Coin, withdrawal.Amount, withdrawal.Status);
+
+        var withdrawalKey = WithdrawalKey(withdrawal);
+        if (withdrawalKey is null)
+        {
+            _logger.LogWarning("Bybit sync: withdrawal without txID or withdrawId for account {AccountId} cannot be deduplicated; skipped", account.Id);
+            await WriteDepositWithdrawalSyncLogAsync(withdrawal, symbol, userId, account.Id, "Failed", "Withdrawal has no txID or withdrawId", "BybitWithdrawal", logId, cancellationToken);
+            return false;
+        }
 
         if (!TryParseDepositWithdrawalAmount(withdrawal, out var amount))
         {
@@ -257,7 +285,8 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         }
 
         var existingTx = await _context.AccountTransactions
-            .FirstOrDefaultAsync(t => t.ExchangeTransactionId == withdrawal.TxId, cancellationToken);
+            .FirstOrDefaultAsync(t => t.ExchangeTransactionId == withdrawalKey
+                && EF.Property<int?>(t, "AccountId") == account.Id, cancellationToken);
         if (existingTx != null)
         {
             if (existingTx.ExchangeStatus != withdrawal.Status)
@@ -290,7 +319,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
 
         var successAt = ParseExchangeDate(withdrawal.CreateTime ?? withdrawal.SuccessAt);
 
-        var withdrawalPrice = await GetMarketPriceAsync(symbol, cancellationToken);
+        var withdrawalPrice = await GetPriceAtAsync(symbol, successAt, cancellationToken);
 
         var withdrawalCryptoTx = new CryptoTransaction(
             amount,
@@ -301,9 +330,9 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             fee);
 
         if (applyCashBalance)
-            cryptoAsset.AddTransaction(withdrawalCryptoTx);
+            cryptoAsset.AddTransaction(withdrawalCryptoTx, _transferCostPolicy);
         else
-            cryptoAsset.AddHistoricalTransaction(withdrawalCryptoTx);
+            cryptoAsset.AddHistoricalTransaction(withdrawalCryptoTx, _transferCostPolicy);
 
         var accountTx = new AccountTransaction(
             date: successAt,
@@ -315,7 +344,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             cryptoAssetId: cryptoAsset.Id,
             cryptoAsset: cryptoAsset,
             fee: fee,
-            exchangeTransactionId: withdrawal.TxId,
+            exchangeTransactionId: WithdrawalKey(withdrawal),
             exchangeStatus: withdrawal.Status);
 
         var result = applyCashBalance
@@ -331,7 +360,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         await WriteDepositWithdrawalSyncLogAsync(withdrawal, symbol, userId, account.Id, "Success", null, "BybitWithdrawal", logId, cancellationToken);
         _logger.LogInformation("Bybit sync: saved withdrawal {TxId} ({Amount} {Symbol}, Status: {Status})", withdrawal.TxId, amount, symbol, withdrawal.Status);
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
@@ -349,7 +377,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             cryptoAssetId: null,
             cryptoAsset: null,
             fee: 0,
-            exchangeTransactionId: deposit.TxId,
+            exchangeTransactionId: DepositKey(deposit),
             exchangeStatus: deposit.Status);
 
         var result = applyCashBalance
@@ -365,7 +393,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         await WriteDepositWithdrawalSyncLogAsync(deposit, symbol, userId, account.Id, "Success", null, "BybitDeposit", logId, cancellationToken);
         _logger.LogInformation("Bybit sync: saved cash deposit {TxId} ({Amount} {Symbol}, Status: {Status})", deposit.TxId, amount, symbol, deposit.Status);
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
@@ -383,7 +410,7 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             cryptoAssetId: null,
             cryptoAsset: null,
             fee: fee,
-            exchangeTransactionId: withdrawal.TxId,
+            exchangeTransactionId: WithdrawalKey(withdrawal),
             exchangeStatus: withdrawal.Status);
 
         var result = applyCashBalance
@@ -399,24 +426,26 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         await WriteDepositWithdrawalSyncLogAsync(withdrawal, symbol, userId, account.Id, "Success", null, "BybitWithdrawal", logId, cancellationToken);
         _logger.LogInformation("Bybit sync: saved cash withdrawal {TxId} ({Amount} {Symbol}, Status: {Status})", withdrawal.TxId, amount, symbol, withdrawal.Status);
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
     public async Task<bool> ProcessInternalTransferAsync(BybitInternalTransferRow transfer, Account account, int userId, CancellationToken cancellationToken, bool applyCashBalance = true)
     {
-        if (!IsCashCoin(transfer.Coin))
-            return true;
-
-        if (!decimal.TryParse(transfer.Amount, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var amount))
-            return false;
-
+        // Decide whether the transfer involves this account before validating it, so a malformed transfer between
+        // two other accounts is ignored here rather than reported as a skipped item.
         var isTransferIn = IsTransferMatch(account, transfer.ToAccountType, transfer.ToMemberId);
         var isTransferOut = IsTransferMatch(account, transfer.FromAccountType, transfer.FromMemberId);
         if (isTransferIn && isTransferOut)
             return true;
         if (!isTransferIn && !isTransferOut)
             return true;
+
+        if (!decimal.TryParse(transfer.Amount, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var amount))
+        {
+            _logger.LogWarning("Bybit sync: transfer {TransferId} for account {AccountId} has an unparseable amount; skipped", transfer.TransferId, account.Id);
+            await WriteTransferSyncLogAsync(transfer, userId, account.Id, $"Could not parse amount '{transfer.Amount}'", cancellationToken);
+            return false;
+        }
 
         var direction = isTransferIn ? "in" : "out";
         var exchangeTransactionId = $"bybit-internal-transfer-{transfer.TransferId}-{direction}-{account.Id}";
@@ -425,12 +454,17 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         if (existingTx)
             return true;
 
-        var transactionType = isTransferIn
-            ? EAccountTransactionType.TransferIn
-            : EAccountTransactionType.TransferOut;
         var timestamp = long.TryParse(transfer.Timestamp, out var unixMilliseconds)
             ? DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds).DateTime
             : DateTime.UtcNow;
+
+        if (!IsCashCoin(transfer.Coin))
+            return await ProcessCryptoTransferAsync(transfer, account, userId, isTransferIn, amount, exchangeTransactionId,
+                new DateTimeOffset(DateTime.SpecifyKind(timestamp, DateTimeKind.Utc)), cancellationToken);
+
+        var transactionType = isTransferIn
+            ? EAccountTransactionType.TransferIn
+            : EAccountTransactionType.TransferOut;
         var accountTx = new AccountTransaction(
             date: timestamp,
             transactionType: transactionType,
@@ -450,12 +484,87 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         if (!result.IsSuccess)
         {
             _logger.LogError("Bybit sync: internal transfer {TransferId} failed for account {AccountId}: {Message}", transfer.TransferId, account.Id, result.Message);
+            await WriteTransferSyncLogAsync(transfer, userId, account.Id, result.Message, cancellationToken);
             return false;
         }
 
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
+    }
+
+    // A coin moved between two of the user's Bybit UIDs. Each side records its half from its own sync: a TransferOut on
+    // the source and a TransferIn on the destination, priced at what the coins cost the source, so the cost moves with
+    // them. Cash and total deposited are not touched: the account history entry is a crypto deposit or withdrawal.
+    private async Task<bool> ProcessCryptoTransferAsync(BybitInternalTransferRow transfer, Account account, int userId, bool isTransferIn,
+        decimal amount, string exchangeTransactionId, DateTimeOffset transferredAt, CancellationToken cancellationToken)
+    {
+        var cryptoAsset = await FindOrCreateCryptoAssetAsync(account, transfer.Coin, cancellationToken);
+        if (cryptoAsset == null)
+        {
+            await WriteTransferSyncLogAsync(transfer, userId, account.Id, $"Could not resolve asset for symbol {transfer.Coin}", cancellationToken);
+            return false;
+        }
+
+        var price = await GetTransferPriceAsync(transfer, account, cryptoAsset, isTransferIn, amount, transferredAt, cancellationToken);
+        cryptoAsset.AddHistoricalTransaction(new CryptoTransaction(
+            amount,
+            price,
+            transferredAt,
+            "Bybit",
+            isTransferIn ? ETransactionType.TransferIn : ETransactionType.TransferOut,
+            0), _transferCostPolicy);
+
+        RecordWithoutCashMutation(account, new AccountTransaction(
+            date: transferredAt.UtcDateTime,
+            transactionType: isTransferIn ? EAccountTransactionType.DepositCrypto : EAccountTransactionType.WithdrawCrypto,
+            amount: amount,
+            cryptoCurrentPrice: price,
+            exchangeName: "Bybit",
+            notes: isTransferIn
+                ? $"Auto-synced from Bybit {transfer.Coin} transfer {transfer.TransferId} from UID {transfer.FromMemberId}"
+                : $"Auto-synced from Bybit {transfer.Coin} transfer {transfer.TransferId} to UID {transfer.ToMemberId}",
+            cryptoAssetId: cryptoAsset.Id,
+            cryptoAsset: cryptoAsset,
+            fee: 0,
+            exchangeTransactionId: exchangeTransactionId,
+            exchangeStatus: "InternalTransfer"));
+
+        await _context.SaveChangesAsync(cancellationToken);
+        _logger.LogInformation("Bybit sync: recorded {Coin} transfer {TransferId} ({Direction}) for account {AccountId} at {Price}",
+            transfer.Coin, transfer.TransferId, isTransferIn ? "in" : "out", account.Id, price);
+        return true;
+    }
+
+    // The source's average cost just before the transfer. Falls back to the market price at the transfer when the
+    // source is not one of the user's accounts, or its history does not explain the coins sent: carrying an average
+    // from incomplete history would record a wrong cost for good.
+    private async Task<decimal> GetTransferPriceAsync(BybitInternalTransferRow transfer, Account account, CryptoAsset accountAsset,
+        bool isTransferIn, decimal amount, DateTimeOffset transferredAt, CancellationToken cancellationToken)
+    {
+        var sourceAsset = isTransferIn
+            ? await FindSourceAssetAsync(account, transfer.FromMemberId, transfer.Coin, cancellationToken)
+            : accountAsset;
+        if (sourceAsset?.AveragePriceBefore(transferredAt, amount) is { } averagePrice)
+            return averagePrice;
+
+        _logger.LogInformation("Bybit sync: no known cost for {Coin} transfer {TransferId} from UID {FromUid}; using the market price at the transfer",
+            transfer.Coin, transfer.TransferId, transfer.FromMemberId);
+        return await GetPriceAtAsync(transfer.Coin, transferredAt, cancellationToken);
+    }
+
+    private async Task<CryptoAsset?> FindSourceAssetAsync(Account account, string sourceUid, string coin, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sourceUid))
+            return null;
+
+        var source = await _context.Accounts
+            .Include(a => a.CryptoAssets).ThenInclude(a => a.Transactions)
+            .FirstOrDefaultAsync(a => a.UserId == account.UserId
+                && a.Id != account.Id
+                && a.Exchange == "Bybit"
+                && a.ExternalId == sourceUid
+                && !a.IsDeleted, cancellationToken);
+        return source?.CryptoAssets.FirstOrDefault(a => a.Symbol.Equals(coin, StringComparison.OrdinalIgnoreCase));
     }
 
     private static Response RecordWithoutCashMutation(Account account, AccountTransaction accountTransaction)
@@ -495,7 +604,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
                 account.AddToBalance(balance - account.Balance);
                 existingTx.UpdateAmount(balance);
                 await _context.SaveChangesAsync(cancellationToken);
-                _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
             }
             return true;
         }
@@ -524,7 +632,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         }
 
         await _context.SaveChangesAsync(cancellationToken);
-        _cacheService.Remove($"{CacheKeyConstants.UserAccountDetails}{userId}");
         return true;
     }
 
@@ -552,6 +659,17 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         }
 
         status.MarkConnected(lastOrderId ?? string.Empty, checkpointAt);
+        await _context.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task MarkSyncStatusWarningAsync(int userId, int accountId, string warningMessage, CancellationToken cancellationToken)
+    {
+        var status = await _context.SyncStatuses
+            .FirstOrDefaultAsync(s => s.UserId == userId && s.AccountId == accountId && s.ExchangeName == "Bybit", cancellationToken);
+        if (status is null)
+            return;
+
+        status.RecordWarning(warningMessage);
         await _context.SaveChangesAsync(cancellationToken);
     }
 
@@ -602,36 +720,30 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         if (existing != null)
             return existing;
 
-        try
+        // Exceptions (CoinMarketCap outage, database error) propagate so the sync fails and retries the item later.
+        // Only an answer that the coin is unknown, or an asset the account rejects, returns null so the caller skips it.
+        var quote = await _coinMarketCapService.GetQuoteBySymbol(symbol.ToUpperInvariant());
+        if (quote?.Data == null || !quote.Data.Any())
         {
-            var quote = await _coinMarketCapService.GetQuoteBySymbol(symbol.ToUpperInvariant());
-            if (quote?.Data == null || !quote.Data.Any())
-            {
-                _logger.LogDebug("Bybit sync: CoinMarketCap returned no data for symbol {Symbol}", symbol);
-                return null;
-            }
-
-            var coin = quote.Data.First().Value;
-            var newAsset = new CryptoAsset(coin.Name, coin.Name, coin.Symbol, coin.Id);
-            var addResult = account.AddCryptoAsset(newAsset);
-
-            if (!addResult.IsSuccess)
-            {
-                _logger.LogDebug("Bybit sync: could not add crypto asset {Symbol}: {Message}", symbol, addResult.Message);
-                return null;
-            }
-
-            _context.Accounts.Update(account);
-            await _context.SaveChangesAsync(cancellationToken);
-
-            _logger.LogInformation("Bybit sync: auto-created crypto asset {Symbol} (CMC ID {Id})", coin.Symbol, coin.Id);
-            return newAsset;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Bybit sync: error creating crypto asset for {Symbol}", symbol);
+            _logger.LogDebug("Bybit sync: CoinMarketCap returned no data for symbol {Symbol}", symbol);
             return null;
         }
+
+        var coin = quote.Data.First().Value;
+        var newAsset = new CryptoAsset(coin.Name, coin.Name, coin.Symbol, coin.Id);
+        var addResult = account.AddCryptoAsset(newAsset);
+
+        if (!addResult.IsSuccess)
+        {
+            _logger.LogDebug("Bybit sync: could not add crypto asset {Symbol}: {Message}", symbol, addResult.Message);
+            return null;
+        }
+
+        _context.Accounts.Update(account);
+        await _context.SaveChangesAsync(cancellationToken);
+
+        _logger.LogInformation("Bybit sync: auto-created crypto asset {Symbol} (CMC ID {Id})", coin.Symbol, coin.Id);
+        return newAsset;
     }
 
     private async Task<List<string>> GetQuoteCurrenciesAsync()
@@ -691,6 +803,30 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             ErrorMessage: errorMessage,
             Timestamp: DateTime.UtcNow,
             ImportSource: importSource);
+
+        var blobPath = BlobLogPaths.Daily("sync", DateTime.UtcNow);
+        await _blobStorageService.AppendLogAsync(_storageSettings.LogContainer, blobPath, entry, cancellationToken);
+    }
+
+    // Transfers that cannot be imported are skipped and the checkpoint moves past them, so the sync log is the only
+    // place a user can find them. OrderId carries the Bybit transfer id.
+    private async Task WriteTransferSyncLogAsync(BybitInternalTransferRow transfer, int userId, int accountId, string? errorMessage, CancellationToken cancellationToken)
+    {
+        _ = decimal.TryParse(transfer.Amount, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var qty);
+        var entry = new SyncLogEntry(
+            Id: Guid.NewGuid().ToString(),
+            UserId: userId,
+            AccountId: accountId,
+            ExchangeName: "Bybit",
+            OrderId: transfer.TransferId,
+            Symbol: transfer.Coin,
+            Side: "Transfer",
+            Qty: qty,
+            Price: 0,
+            Status: "Failed",
+            ErrorMessage: errorMessage,
+            Timestamp: DateTime.UtcNow,
+            ImportSource: "BybitTransfer");
 
         var blobPath = BlobLogPaths.Daily("sync", DateTime.UtcNow);
         await _blobStorageService.AppendLogAsync(_storageSettings.LogContainer, blobPath, entry, cancellationToken);
@@ -803,11 +939,29 @@ public class BybitOrderSyncService : IBybitOrderSyncService
 
         accountTransaction.UpdateFee(fee.Amount, fee.Currency, fee.QuoteValue, fee.ExecutionId);
         cryptoTransaction.UpdateFee(fee.Amount, fee.Currency, fee.QuoteValue, fee.ExecutionId);
-        cryptoAsset.RecalculateFromTransactions();
+        cryptoAsset.RecalculateFromTransactions(_transferCostPolicy);
         await _context.SaveChangesAsync(cancellationToken);
     }
 
     private sealed record ResolvedBybitFee(decimal Amount, string? Currency, decimal? QuoteValue, string? ExecutionId);
+
+    private static readonly string[] UsdQuoteCurrencies = ["USDT", "USDC", "USD"];
+
+    internal static bool IsUsdQuoted(string tradingPair) =>
+        UsdQuoteCurrencies.Any(quote => tradingPair.EndsWith(quote, StringComparison.OrdinalIgnoreCase));
+
+    // Key stored in AccountTransactions.ExchangeTransactionId. The on-chain txID is kept when present so rows saved
+    // before Bybit record ids were used still match; otherwise Bybit's own unique record id identifies the record.
+    // Lookups are scoped to the account: two accounts can legitimately share a txID (one withdraws, the other receives).
+    internal static string? DepositKey(BybitDepositWithdrawalRow row) =>
+        !string.IsNullOrWhiteSpace(row.TxId) ? row.TxId
+        : !string.IsNullOrWhiteSpace(row.Id) ? $"bybit-deposit-{row.Id}"
+        : null;
+
+    internal static string? WithdrawalKey(BybitDepositWithdrawalRow row) =>
+        !string.IsNullOrWhiteSpace(row.TxId) ? row.TxId
+        : !string.IsNullOrWhiteSpace(row.WithdrawId) ? $"bybit-withdraw-{row.WithdrawId}"
+        : null;
 
     private static bool IsCashCoin(string symbol) => BybitCashBalance.CashCoins.Contains(symbol, StringComparer.OrdinalIgnoreCase);
 
@@ -820,6 +974,17 @@ public class BybitOrderSyncService : IBybitOrderSyncService
             && (accountType.Equals("UNIFIED", StringComparison.OrdinalIgnoreCase)
                 || accountType.Equals("FUND", StringComparison.OrdinalIgnoreCase))
             && string.Equals(account.ExternalId, memberId, StringComparison.Ordinal);
+    }
+
+    // Price at the time an event happened, from Bybit's candles. Only when Bybit has no {coin}USDT candle does it fall back
+    // to today's CoinMarketCap price. A failed candle request throws, so the event is retried rather than mispriced.
+    private async Task<decimal> GetPriceAtAsync(string symbol, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        if (_bybitService is not null && await _bybitService.GetSpotPriceAtAsync(symbol, at, cancellationToken) is { } price)
+            return price;
+
+        _logger.LogWarning("Bybit sync: no {Symbol}USDT candle at {At}; using the current CoinMarketCap price", symbol, at);
+        return await GetMarketPriceAsync(symbol, cancellationToken);
     }
 
     private async Task<decimal> GetMarketPriceAsync(string symbol, CancellationToken cancellationToken)

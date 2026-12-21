@@ -1,6 +1,7 @@
 export const environment = {
   production: true,
-  apiUrl: 'https://dgi-api-w-dzhgetg4g7hab0fp.northeurope-01.azurewebsites.net/api',
+  // Overridden at CI build time from GitHub Environment variable AZURE_API_BASE_URL.
+  apiUrl: 'https://dginvest-stage-api-weu-01.azurewebsites.net/api',
   navbarColor: 'bg-secondary',
   btnColor: 'btn-secondary',
 };

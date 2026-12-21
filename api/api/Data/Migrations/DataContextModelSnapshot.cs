@@ -147,35 +147,6 @@ namespace api.Migrations
                     b.ToTable("AccountTransactions");
                 });
 
-            modelBuilder.Entity("api.Cryptos.Models.Address", b =>
-                {
-                    b.Property<int>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("int");
-
-                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
-
-                    b.Property<string>("AddressName")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
-
-                    b.Property<string>("AddressValue")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
-
-                    b.Property<int>("CryptoAssetId")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("Deleted")
-                        .HasColumnType("bit");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("CryptoAssetId");
-
-                    b.ToTable("Address");
-                });
-
             modelBuilder.Entity("api.Cryptos.Models.Crypto", b =>
                 {
                     b.Property<int>("Id")
@@ -237,6 +208,33 @@ namespace api.Migrations
                     b.HasIndex("UserId");
 
                     b.ToTable("UserPortfolioSnapshots");
+                });
+
+            modelBuilder.Entity("api.Exchanges.Models.BybitPendingOrder", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<int>("AccountId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("FirstSeenAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("OrderId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("varchar");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AccountId", "OrderId")
+                        .IsUnique();
+
+                    b.ToTable("BybitPendingOrders", (string)null);
                 });
 
             modelBuilder.Entity("api.Exchanges.Models.ExchangeIntegration", b =>
@@ -554,15 +552,13 @@ namespace api.Migrations
                     b.Navigation("CryptoAsset");
                 });
 
-            modelBuilder.Entity("api.Cryptos.Models.Address", b =>
+            modelBuilder.Entity("api.Exchanges.Models.BybitPendingOrder", b =>
                 {
-                    b.HasOne("api.Models.Cryptos.CryptoAsset", "CryptoAsset")
-                        .WithMany("Addresses")
-                        .HasForeignKey("CryptoAssetId")
+                    b.HasOne("api.Cryptos.Models.Account", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
-
-                    b.Navigation("CryptoAsset");
                 });
 
             modelBuilder.Entity("api.Exchanges.Models.ExchangeIntegration", b =>
@@ -598,8 +594,6 @@ namespace api.Migrations
 
             modelBuilder.Entity("api.Models.Cryptos.CryptoAsset", b =>
                 {
-                    b.Navigation("Addresses");
-
                     b.Navigation("Transactions");
                 });
 
