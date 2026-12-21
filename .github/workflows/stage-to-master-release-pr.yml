@@ -72,8 +72,9 @@ jobs:
 
           ci_infra_files=$(git diff --name-only origin/master..origin/stage -- '.github/workflows/' 'infra/' || true)
 
-          body_file="/tmp/release-pr-body.md"
+          summary_file="/tmp/release-summary.md"
           {
+            echo "<!-- release-summary:start -->"
             echo "## Resumo"
             echo ""
             echo "\`stage\` está **$change_count mudança(s)** à frente de \`master\`."
@@ -100,21 +101,65 @@ jobs:
               done <<< "$ci_infra_files"
               echo ""
             fi
-            echo "## Checklist operacional de release"
-            echo ""
-            echo "- [ ] Validado no **STAGE** (24–48h sem erros nos logs)"
-            echo "- [ ] Se houver migrations: rodar queries pré-migration no banco PROD e confirmar \`Migrations__RemoteTrigger*\`"
-            echo "- [ ] Se houver novos secrets/env vars: configurar em PROD e no GitHub Environment \`production\`"
-            echo "- [ ] **Pausar (Stop)** a Function App de PROD antes do deploy"
-            echo "- [ ] Mergear este PR com **Merge commit** *(nunca Squash nem Rebase)*"
-            echo "- [ ] Rodar **Full Stack Deployment Pipeline** (\`Use workflow from: master\`, \`environment: production\`)"
-            echo "- [ ] **Religar (Start)** a Function App de PROD e validar login, saldos, preços e Bybit sync"
-          } > "$body_file"
+            echo "<!-- release-summary:end -->"
+          } > "$summary_file"
+
+          body_file="/tmp/release-pr-body.md"
 
           if [ -n "$existing_pr" ]; then
+            existing_body_file="/tmp/existing-body.md"
+            gh pr view "$existing_pr" --json body --jq '.body // ""' > "$existing_body_file"
+
+            merge_result=$(python3 - "$existing_body_file" "$summary_file" "$body_file" <<'PY'
+          import re
+          import sys
+
+          existing_path, summary_path, out_path = sys.argv[1:4]
+          existing = open(existing_path, encoding="utf-8").read()
+          summary = open(summary_path, encoding="utf-8").read().strip()
+
+          pattern = re.compile(
+              r"<!-- release-summary:start -->.*?<!-- release-summary:end -->",
+              re.DOTALL,
+          )
+          if pattern.search(existing):
+              updated = pattern.sub(lambda _: summary, existing, count=1)
+          elif existing.strip():
+              updated = f"{summary}\n\n{existing.lstrip()}"
+          else:
+              updated = summary
+
+          if updated.strip() == existing.strip():
+              print("unchanged")
+          else:
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  fh.write(updated)
+              print("changed")
+          PY
+            )
+
+            if [ "$merge_result" = "unchanged" ]; then
+              echo "Release PR #$existing_pr summary is already up to date."
+              exit 0
+            fi
+
             gh pr edit "$existing_pr" --body-file "$body_file"
-            echo "Updated existing release PR #$existing_pr ($change_count changes)."
+            echo "Updated summary section on existing release PR #$existing_pr ($change_count changes)."
           else
+            {
+              cat "$summary_file"
+              echo ""
+              echo "## Checklist operacional de release"
+              echo ""
+              echo "- [ ] Validado no **STAGE** (24–48h sem erros nos logs)"
+              echo "- [ ] Se houver migrations: rodar queries pré-migration no banco PROD e confirmar \`Migrations__RemoteTrigger*\`"
+              echo "- [ ] Se houver novos secrets/env vars: configurar em PROD e no GitHub Environment \`production\`"
+              echo "- [ ] **Pausar (Stop)** a Function App de PROD antes do deploy"
+              echo "- [ ] Mergear este PR com **Merge commit** *(nunca Squash nem Rebase)*"
+              echo "- [ ] Rodar **Full Stack Deployment Pipeline** (\`Use workflow from: master\`, \`environment: production\`)"
+              echo "- [ ] **Religar (Start)** a Function App de PROD e validar login, saldos, preços e Bybit sync"
+            } > "$body_file"
+
             gh pr create \
               --draft \
               --base master \
