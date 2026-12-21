@@ -4,9 +4,6 @@
 name: Build and deploy dotnet core app to Azure Function App - sanfi-tracker-func-prod
 
 on:
-  push:
-    branches:
-      - master
   workflow_dispatch:
 
 env:
