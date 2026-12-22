@@ -191,9 +191,13 @@ public class CryptoAsset : Entity
                     break;
 
                 case ETransactionType.Sell:
-                    if (t.Amount > balance) break; // skip corrupted sells
-                    invested -= t.Amount * (balance == 0 ? 0 : invested / balance);
-                    balance -= t.Amount;
+                    // A sell can exceed what history explains (missing earlier buys or transfers). Sell the known coins
+                    // first with their cost and zero balance/invested so pre-sell cost does not contaminate later lots.
+                    // Applies to both Legacy and Proportional: skipping a real sell is a bug under either policy.
+                    var sold = Math.Min(t.Amount, balance);
+                    if (sold == 0) break;
+                    invested -= sold * (invested / balance);
+                    balance -= sold;
                     if (balance == 0) invested = 0;
                     break;
 

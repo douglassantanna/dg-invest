@@ -181,4 +181,79 @@ public class CryptoAssetCostBasisTests
         costBasis.AveragePrice.Should().Be(60_000m);
         costBasis.GainLoss.Should().Be(20_000m);
     }
+
+    [Theory]
+    [InlineData(TransferCostPolicy.Proportional)]
+    [InlineData(TransferCostPolicy.Legacy)]
+    public void SellLargerThanKnownBalance_ClearsOldCostBeforeLaterBuys(TransferCostPolicy policy)
+    {
+        // Asset 21 (BTC, #344): a sell larger than known history emptied the pre-2026 lot;
+        // later 2026 buys/sells net to 0.000462 BTC at ~73,218 before reconciling to Bybit's 0.00046156.
+        var asset = Asset(
+            Tx(ETransactionType.Buy, 0.008344m, 111_450m, 0),
+            Tx(ETransactionType.Sell, 0.015319m, 87_800m, 90),
+            Tx(ETransactionType.Buy, 0.000662m, 73_218m, 365),
+            Tx(ETransactionType.Sell, 0.000200m, 75_000m, 380));
+
+        asset.RecalculateFromTransactions(policy);
+        asset.ReconcileBalance(0.00046156m);
+
+        const decimal currentPrice = 53_362.51m; // 0.00046156 * 53,362.51 ≈ 24.63
+        var costBasis = asset.GetCostBasis(currentPrice, policy);
+
+        asset.HistoryBalance().Should().Be(0.000462m);
+        costBasis.UnexplainedBalance.Should().Be(0m);
+        costBasis.AveragePrice.Should().BeApproximately(73_218m, 1m);
+        costBasis.Invested.Should().BeApproximately(33.79m, 0.02m);
+        costBasis.GainLossPercentage.Should().BeApproximately(-27.1m, 0.1m);
+    }
+
+    [Theory]
+    [InlineData(TransferCostPolicy.Proportional)]
+    [InlineData(TransferCostPolicy.Legacy)]
+    public void SellWhenKnownBalanceIsZero_DoesNotCorruptSubsequentBuys(TransferCostPolicy policy)
+    {
+        var asset = Asset(
+            Tx(ETransactionType.Sell, 0.5m, 90_000m, 0),
+            Tx(ETransactionType.Buy, 0.2m, 70_000m, 1));
+
+        asset.RecalculateFromTransactions(policy);
+
+        asset.Balance.Should().Be(0.2m);
+        asset.TotalInvested.Should().Be(14_000m);
+        asset.AveragePrice.Should().Be(70_000m);
+    }
+
+    [Theory]
+    [InlineData(TransferCostPolicy.Proportional)]
+    [InlineData(TransferCostPolicy.Legacy)]
+    public void Preview_SellLargerThanKnownBalance_ShowsFixedAveragePriceWithoutMutatingAsset(TransferCostPolicy policy)
+    {
+        var asset = Asset(
+            Tx(ETransactionType.Buy, 0.008344m, 111_450m, 0),
+            Tx(ETransactionType.Sell, 0.015319m, 87_800m, 90),
+            Tx(ETransactionType.Buy, 0.000462m, 73_218m, 365));
+        asset.ReconcileBalance(0.00046156m);
+        var storedInvested = asset.TotalInvested;
+
+        var preview = asset.PreviewCostBasis(53_362.51m, policy);
+
+        preview.AveragePrice.Should().BeApproximately(73_218m, 1m);
+        preview.Invested.Should().BeApproximately(33.79m, 0.02m);
+        asset.TotalInvested.Should().Be(storedInvested, "a preview must not mutate stored values");
+    }
+
+    [Fact]
+    public void AveragePriceBefore_AfterSellLargerThanKnownBalance_IgnoresClearedOldCost()
+    {
+        var asset = Asset(
+            Tx(ETransactionType.Buy, 0.008344m, 111_450m, 0),
+            Tx(ETransactionType.Sell, 0.015319m, 87_800m, 90),
+            Tx(ETransactionType.Buy, 0.000462m, 73_218m, 365));
+
+        var avgBeforeTransfer = asset.AveragePriceBefore(Day.AddDays(370), 0.0004m);
+
+        avgBeforeTransfer.Should().NotBeNull();
+        avgBeforeTransfer!.Value.Should().BeApproximately(73_218m, 1m);
+    }
 }
