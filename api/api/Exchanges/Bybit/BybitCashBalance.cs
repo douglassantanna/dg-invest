@@ -5,9 +5,16 @@ namespace api.Exchanges.Bybit;
 public static class BybitCashBalance
 {
     public static readonly string[] CashCoins = ["USDT", "USDC"];
+    public static readonly string[] FiatCoins =
+    [
+        "BRL", "USD", "EUR", "GBP", "TRY", "ARS", "MXN",
+        "AUD", "CAD", "CHF", "JPY", "PLN", "UAH", "ZAR"
+    ];
     private static readonly HashSet<string> CashCoinSet = new(CashCoins, StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> FiatCoinSet = new(FiatCoins, StringComparer.OrdinalIgnoreCase);
 
     public static bool IsCashCoin(string symbol) => CashCoinSet.Contains(symbol);
+    public static bool IsFiatCoin(string symbol) => FiatCoinSet.Contains(symbol);
 
     public static decimal FromAccountCoinBalance(BybitAccountCoinBalanceResponse response)
     {
