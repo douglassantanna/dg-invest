@@ -769,12 +769,6 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         if (catalogCrypto is not null)
             return (catalogCrypto.Name, catalogCrypto.Symbol, catalogCrypto.CoinMarketCapId);
 
-        var existingAsset = await _context.CryptoAssets
-            .AsNoTracking()
-            .FirstOrDefaultAsync(ca => ca.Symbol.ToUpper() == normalizedSymbol && ca.CoinMarketCapId > 0, cancellationToken);
-        if (existingAsset is not null)
-            return (existingAsset.CryptoCurrency, existingAsset.Symbol, existingAsset.CoinMarketCapId);
-
         return null;
     }
 

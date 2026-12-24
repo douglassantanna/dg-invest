@@ -1133,19 +1133,6 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         foreach (var match in catalogMatches)
             resolved.TryAdd(match.Symbol, (match.Name, match.Symbol, match.CoinMarketCapId));
 
-        var remaining = normalizedSymbols.Where(symbol => !resolved.ContainsKey(symbol)).ToList();
-        if (remaining.Count == 0)
-            return resolved;
-
-        var assetMatches = await _context.CryptoAssets
-            .AsNoTracking()
-            .Where(ca => remaining.Contains(ca.Symbol.ToUpper()) && ca.CoinMarketCapId > 0)
-            .Select(ca => new { Name = ca.CryptoCurrency, ca.Symbol, ca.CoinMarketCapId })
-            .ToListAsync(cancellationToken);
-
-        foreach (var match in assetMatches)
-            resolved.TryAdd(match.Symbol, (match.Name, match.Symbol, match.CoinMarketCapId));
-
         return resolved;
     }
 

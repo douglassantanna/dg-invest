@@ -979,4 +979,48 @@ public class BybitAccountSyncServiceSyncTests
             c => c.GetQuotesBySymbols(It.Is<string[]>(symbols => symbols.OrderBy(s => s).SequenceEqual(new[] { "NEWX", "NIGHT" }))),
             Times.Once);
     }
+
+    [Fact]
+    public async Task SyncAsync_BalanceReconciliation_DoesNotReuseUnverifiedMetadataFromOtherAccounts()
+    {
+        var harness = await Harness.CreateAsync();
+        var otherAccount = new Account("Manual", 2, EAccountType.Manual);
+        otherAccount.AddCryptoAsset(new CryptoAsset("USD", "NIGHT", "NIGHT", 123456)).IsSuccess.Should().BeTrue();
+        harness.Context.Accounts.Add(otherAccount);
+        await harness.Context.SaveChangesAsync();
+
+        harness.Bybit.Setup(s => s.GetWalletBalanceAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<BybitRegion>(), "UNIFIED", It.IsAny<string?>()))
+            .ReturnsAsync(new BybitWalletBalanceResponse
+            {
+                Result = new BybitWalletBalanceResult
+                {
+                    List =
+                    [
+                        new BybitWalletBalanceAccount
+                        {
+                            Coin = [new BybitWalletBalanceCoin { Coin = "NIGHT", WalletBalance = "200" }]
+                        }
+                    ]
+                }
+            });
+
+        harness.CoinMarketCap.Setup(c => c.GetQuotesBySymbols(It.IsAny<string[]>()))
+            .ReturnsAsync(new GetQuoteResponse(
+                new Status(0, null),
+                new Dictionary<string, Coin>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["NIGHT"] = new Coin(99999, "Midnight", "NIGHT", DateTime.UtcNow, new Quote(new USD(0.1m, DateTime.UtcNow, 0)))
+                }));
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue();
+        var created = harness.Account.CryptoAssets.Should().ContainSingle(a => a.Symbol == "NIGHT").Subject;
+        created.CoinMarketCapId.Should().Be(99999);
+        created.CryptoCurrency.Should().Be("Midnight");
+        harness.CoinMarketCap.Verify(
+            c => c.GetQuotesBySymbols(It.Is<string[]>(symbols => symbols.SequenceEqual(new[] { "NIGHT" }))),
+            Times.Once);
+    }
 }
