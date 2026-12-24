@@ -237,6 +237,88 @@ namespace api.Migrations
                     b.ToTable("BybitPendingOrders", (string)null);
                 });
 
+            modelBuilder.Entity("api.Exchanges.Models.ExchangeBackfillJob", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<int>("AccountId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ConsecutiveFailures")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("CursorUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(1000)
+                        .HasColumnType("varchar");
+
+                    b.Property<string>("Exchange")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("varchar");
+
+                    b.Property<DateTime>("FromDateUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ImportedDeposits")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ImportedOrders")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ImportedTransfers")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ImportedWithdrawals")
+                        .HasColumnType("int");
+
+                    b.Property<string>("LastOrderId")
+                        .HasMaxLength(100)
+                        .HasColumnType("varchar");
+
+                    b.Property<int>("SkippedItems")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("StartedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("varchar");
+
+                    b.Property<DateTime>("ToDateUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AccountId", "Exchange")
+                        .IsUnique()
+                        .HasFilter("[Status] IN ('Queued', 'Running')");
+
+                    b.HasIndex("UserId", "AccountId", "CreatedAtUtc");
+
+                    b.ToTable("ExchangeBackfillJobs", (string)null);
+                });
+
             modelBuilder.Entity("api.Exchanges.Models.ExchangeIntegration", b =>
                 {
                     b.Property<int>("Id")
@@ -553,6 +635,15 @@ namespace api.Migrations
                 });
 
             modelBuilder.Entity("api.Exchanges.Models.BybitPendingOrder", b =>
+                {
+                    b.HasOne("api.Cryptos.Models.Account", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("api.Exchanges.Models.ExchangeBackfillJob", b =>
                 {
                     b.HasOne("api.Cryptos.Models.Account", null)
                         .WithMany()

@@ -144,6 +144,17 @@ public class ExchangeController : ControllerBase
         if (!result.IsSuccess)
             return Failure(result);
 
+        return Accepted(result);
+    }
+
+    [HttpGet("bybit/backfill/history")]
+    public async Task<ActionResult<Response>> GetBybitBackfillHistory([FromQuery] int? accountId = null, [FromQuery] int limit = 50)
+    {
+        var userId = GetUserId();
+        if (userId == null)
+            return Unauthorized(new Response("Invalid user ID", false));
+
+        var result = await _mediator.Send(new GetBybitBackfillHistoryQuery(userId.Value, accountId, limit));
         return Ok(result);
     }
 
