@@ -679,6 +679,206 @@ public class SyncBybitOrdersTests
     }
 
     [Fact]
+    public async Task Run_WhenAccountHasQueuedBackfillJob_ProcessesBackfillAndSkipsIncrementalSync()
+    {
+        var options = new DbContextOptionsBuilder<DataContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        await using var context = new DataContext(options);
+
+        var account = new Account("Bybit Spot", 1, EAccountType.Exchange, "Bybit", "UID-1");
+        context.Accounts.Add(account);
+        await context.SaveChangesAsync();
+
+        var job = new ExchangeBackfillJob(
+            1,
+            account.Id,
+            "Bybit",
+            new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+        context.ExchangeBackfillJobs.Add(job);
+        await context.SaveChangesAsync();
+
+        var accountSync = new Mock<IBybitAccountSyncService>();
+        accountSync.Setup(s => s.ProcessBackfillJobAsync(
+                It.Is<Account>(a => a.Id == account.Id),
+                It.Is<ExchangeBackfillJob>(j => j.Id == job.Id),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<int?>()))
+            .ReturnsAsync(BybitAccountSyncResult.Succeeded("In progress", windowsProcessed: 1));
+
+        var function = new SyncBybitOrders(
+            accountSync.Object,
+            Mock.Of<IKeyVaultService>(),
+            context,
+            Mock.Of<ILogger<SyncBybitOrders>>(),
+            EnabledConfiguration(),
+            Mock.Of<IEmailService>());
+        var functionContext = new Mock<FunctionContext>();
+        functionContext.SetupGet(x => x.CancellationToken).Returns(CancellationToken.None);
+
+        await function.Run(null!, functionContext.Object);
+
+        accountSync.Verify(s => s.ProcessBackfillJobAsync(
+            It.Is<Account>(a => a.Id == account.Id),
+            It.Is<ExchangeBackfillJob>(j => j.Id == job.Id),
+            It.IsAny<CancellationToken>(),
+            4), Times.Once);
+        accountSync.Verify(s => s.SyncAsync(It.IsAny<Account>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Run_PhaseOrder_RunsIncrementalSyncBeforeBackfillJobs()
+    {
+        var options = new DbContextOptionsBuilder<DataContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        await using var context = new DataContext(options);
+
+        var user1Account = new Account("User1 Bybit", 1, EAccountType.Exchange, "Bybit", "UID-1");
+        var user2Account = new Account("User2 Bybit", 2, EAccountType.Exchange, "Bybit", "UID-2");
+        context.Accounts.AddRange(user1Account, user2Account);
+        await context.SaveChangesAsync();
+
+        var job = new ExchangeBackfillJob(
+            1,
+            user1Account.Id,
+            "Bybit",
+            new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+        context.ExchangeBackfillJobs.Add(job);
+        await context.SaveChangesAsync();
+
+        var callOrder = new List<string>();
+        var accountSync = new Mock<IBybitAccountSyncService>();
+        accountSync.Setup(s => s.SyncAsync(It.IsAny<Account>(), It.IsAny<CancellationToken>()))
+            .Callback<Account, CancellationToken>((acc, _) => callOrder.Add($"sync:{acc.Id}"))
+            .ReturnsAsync(BybitAccountSyncResult.Succeeded("Synced"));
+        accountSync.Setup(s => s.ProcessBackfillJobAsync(
+                It.IsAny<Account>(),
+                It.IsAny<ExchangeBackfillJob>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<int?>()))
+            .Callback<Account, ExchangeBackfillJob, CancellationToken, int?>((acc, _, _, _) => callOrder.Add($"backfill:{acc.Id}"))
+            .ReturnsAsync(BybitAccountSyncResult.Succeeded("In progress", windowsProcessed: 1));
+
+        var function = new SyncBybitOrders(
+            accountSync.Object,
+            Mock.Of<IKeyVaultService>(),
+            context,
+            Mock.Of<ILogger<SyncBybitOrders>>(),
+            EnabledConfiguration(),
+            Mock.Of<IEmailService>());
+        var functionContext = new Mock<FunctionContext>();
+        functionContext.SetupGet(x => x.CancellationToken).Returns(CancellationToken.None);
+
+        await function.Run(null!, functionContext.Object);
+
+        callOrder.Should().Equal($"sync:{user2Account.Id}", $"backfill:{user1Account.Id}");
+    }
+
+    [Fact]
+    public async Task Run_BackfillRoundRobin_RespectsGlobalBudgetAndRotatesByOldestUpdatedAt()
+    {
+        var options = new DbContextOptionsBuilder<DataContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        await using var context = new DataContext(options);
+
+        var acc1 = new Account("U1", 1, EAccountType.Exchange, "Bybit", "UID-1");
+        var acc2 = new Account("U2", 2, EAccountType.Exchange, "Bybit", "UID-2");
+        var acc3 = new Account("U3", 3, EAccountType.Exchange, "Bybit", "UID-3");
+        context.Accounts.AddRange(acc1, acc2, acc3);
+        await context.SaveChangesAsync();
+
+        var baseTime = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+        var job1 = new ExchangeBackfillJob(1, acc1.Id, "Bybit", baseTime.AddDays(-28), baseTime, baseTime);
+        var job2 = new ExchangeBackfillJob(2, acc2.Id, "Bybit", baseTime.AddDays(-28), baseTime, baseTime.AddMinutes(1));
+        var job3 = new ExchangeBackfillJob(3, acc3.Id, "Bybit", baseTime.AddDays(-28), baseTime, baseTime.AddMinutes(2));
+        context.ExchangeBackfillJobs.AddRange(job1, job2, job3);
+        await context.SaveChangesAsync();
+
+        var processedSequence = new List<(int JobId, int? MaxWindows)>();
+        var tickNow = baseTime.AddMinutes(10);
+        var accountSync = new Mock<IBybitAccountSyncService>();
+        accountSync.Setup(s => s.ProcessBackfillJobAsync(
+                It.IsAny<Account>(),
+                It.IsAny<ExchangeBackfillJob>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<int?>()))
+            .Returns(async (Account _, ExchangeBackfillJob job, CancellationToken ct, int? maxWindows) =>
+            {
+                processedSequence.Add((job.Id, maxWindows));
+                tickNow = tickNow.AddSeconds(1);
+                job.MarkRunning(tickNow);
+                await context.SaveChangesAsync(ct);
+                return BybitAccountSyncResult.Succeeded("In progress", windowsProcessed: 1);
+            });
+
+        var function = new SyncBybitOrders(
+            accountSync.Object,
+            Mock.Of<IKeyVaultService>(),
+            context,
+            Mock.Of<ILogger<SyncBybitOrders>>(),
+            EnabledConfiguration(),
+            Mock.Of<IEmailService>(),
+            Microsoft.Extensions.Options.Options.Create(new BybitSettings { BackfillWindowsPerCycle = 2 }));
+        var functionContext = new Mock<FunctionContext>();
+        functionContext.SetupGet(x => x.CancellationToken).Returns(CancellationToken.None);
+
+        // Tick 1 (budget = 2): job1 and job2 run (1 window each); job3 waits.
+        await function.Run(null!, functionContext.Object);
+        processedSequence.Should().Equal((job1.Id, 1), (job2.Id, 1));
+
+        // Tick 2 (budget = 2): job3 now has the oldest UpdatedAtUtc and runs first, followed by job1.
+        processedSequence.Clear();
+        await function.Run(null!, functionContext.Object);
+        processedSequence.Should().Equal((job3.Id, 1), (job1.Id, 1));
+    }
+
+    [Fact]
+    public async Task Run_WhenIncrementalSyncHitsRateLimit_SkipsBackfillPhase()
+    {
+        var options = new DbContextOptionsBuilder<DataContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        await using var context = new DataContext(options);
+
+        var acc1 = new Account("U1", 1, EAccountType.Exchange, "Bybit", "UID-1");
+        var acc2 = new Account("U2", 2, EAccountType.Exchange, "Bybit", "UID-2");
+        context.Accounts.AddRange(acc1, acc2);
+        await context.SaveChangesAsync();
+
+        var job = new ExchangeBackfillJob(2, acc2.Id, "Bybit", new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+        context.ExchangeBackfillJobs.Add(job);
+        await context.SaveChangesAsync();
+
+        var accountSync = new Mock<IBybitAccountSyncService>();
+        accountSync.Setup(s => s.SyncAsync(It.IsAny<Account>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(BybitAccountSyncResult.Failed("Rate limited", 429, BybitApiFailureKind.RateLimited));
+
+        var function = new SyncBybitOrders(
+            accountSync.Object,
+            Mock.Of<IKeyVaultService>(),
+            context,
+            Mock.Of<ILogger<SyncBybitOrders>>(),
+            EnabledConfiguration(),
+            Mock.Of<IEmailService>());
+        var functionContext = new Mock<FunctionContext>();
+        functionContext.SetupGet(x => x.CancellationToken).Returns(CancellationToken.None);
+
+        await function.Run(null!, functionContext.Object);
+
+        accountSync.Verify(s => s.ProcessBackfillJobAsync(
+            It.IsAny<Account>(),
+            It.IsAny<ExchangeBackfillJob>(),
+            It.IsAny<CancellationToken>(),
+            It.IsAny<int?>()), Times.Never);
+    }
+
+    [Fact]
     public void Run_IsScheduledEveryMinute()
     {
         var trigger = typeof(SyncBybitOrders).GetMethod(nameof(SyncBybitOrders.Run))!
