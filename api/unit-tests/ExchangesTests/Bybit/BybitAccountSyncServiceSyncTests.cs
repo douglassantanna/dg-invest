@@ -1,5 +1,6 @@
 using api.AzureKeyVault;
 using api.Cache;
+using api.CoinMarketCap;
 using api.CoinMarketCap.Service;
 using api.Cryptos.Models;
 using api.Data;
@@ -747,6 +748,7 @@ public class BybitAccountSyncServiceSyncTests
         public required Mock<IBybitOrderSyncService> OrderSync { get; init; }
         public required Mock<IKeyVaultService> KeyVault { get; init; }
         public required Mock<IBybitService> Bybit { get; init; }
+        public required Mock<ICoinMarketCapService> CoinMarketCap { get; init; }
         public List<BybitOrderData> Orders { get; } = [];
         public List<BybitDepositWithdrawalRow> Deposits { get; } = [];
         public List<BybitExecutionData> Fills { get; } = [];
@@ -785,12 +787,13 @@ public class BybitAccountSyncServiceSyncTests
 
             var bybit = new Mock<IBybitService>();
             var orderSync = new Mock<IBybitOrderSyncService>();
+            var coinMarketCap = new Mock<ICoinMarketCapService>();
             var service = new BybitAccountSyncService(
                 bybit.Object,
                 orderSync.Object,
                 keyVault.Object,
                 context,
-                Mock.Of<ICoinMarketCapService>(),
+                coinMarketCap.Object,
                 NullLogger<BybitAccountSyncService>.Instance);
 
             var harness = new Harness
@@ -800,7 +803,8 @@ public class BybitAccountSyncServiceSyncTests
                 Service = service,
                 OrderSync = orderSync,
                 KeyVault = keyVault,
-                Bybit = bybit
+                Bybit = bybit,
+                CoinMarketCap = coinMarketCap
             };
 
             bybit.Setup(s => s.GetOrderHistoryAsync(
@@ -874,5 +878,105 @@ public class BybitAccountSyncServiceSyncTests
 
             return harness;
         }
+    }
+
+    [Fact]
+    public async Task SyncAsync_BalanceReconciliation_SkipsFiatReusesDbMetadataAndBatchesUnknownSymbols()
+    {
+        var harness = await Harness.CreateAsync();
+        harness.Context.Cryptos.Add(new Crypto("BNB", "BNB", "", 1839));
+        await harness.Context.SaveChangesAsync();
+
+        harness.Bybit.Setup(s => s.GetWalletBalanceAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<BybitRegion>(), "UNIFIED", It.IsAny<string?>()))
+            .ReturnsAsync(new BybitWalletBalanceResponse
+            {
+                Result = new BybitWalletBalanceResult
+                {
+                    List =
+                    [
+                        new BybitWalletBalanceAccount
+                        {
+                            Coin =
+                            [
+                                new BybitWalletBalanceCoin { Coin = "BRL", WalletBalance = "100" },
+                                new BybitWalletBalanceCoin { Coin = "BNB", WalletBalance = "0.5" },
+                                new BybitWalletBalanceCoin { Coin = "NIGHT", WalletBalance = "200" },
+                                new BybitWalletBalanceCoin { Coin = "NEWX", WalletBalance = "10" }
+                            ]
+                        }
+                    ]
+                }
+            });
+
+        harness.CoinMarketCap.Setup(c => c.GetQuotesBySymbols(It.IsAny<string[]>()))
+            .ReturnsAsync(new GetQuoteResponse(
+                new Status(0, null),
+                new Dictionary<string, Coin>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["NIGHT"] = new Coin(99999, "Midnight", "NIGHT", DateTime.UtcNow, new Quote(new USD(0.1m, DateTime.UtcNow, 0))),
+                    ["NEWX"] = new Coin(99998, "NewX", "NEWX", DateTime.UtcNow, new Quote(new USD(1.5m, DateTime.UtcNow, 0)))
+                }));
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue();
+        harness.Account.CryptoAssets.Select(a => a.Symbol).Should().BeEquivalentTo(["BNB", "NIGHT", "NEWX"]);
+        harness.Account.CryptoAssets.Single(a => a.Symbol == "BNB").CoinMarketCapId.Should().Be(1839);
+        harness.Account.CryptoAssets.Single(a => a.Symbol == "NIGHT").Balance.Should().Be(200m);
+        harness.Account.CryptoAssets.Single(a => a.Symbol == "NEWX").Balance.Should().Be(10m);
+        harness.CoinMarketCap.Verify(c => c.GetQuoteBySymbol(It.IsAny<string>()), Times.Never);
+        harness.CoinMarketCap.Verify(
+            c => c.GetQuotesBySymbols(It.Is<string[]>(symbols => symbols.OrderBy(s => s).SequenceEqual(new[] { "NEWX", "NIGHT" }))),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task SyncAsync_PreWarmsUnknownEventSymbolsInOneBatchCall()
+    {
+        var harness = await Harness.CreateAsync();
+        harness.Context.Cryptos.Add(new Crypto("Bitcoin", "BTC", "", 1));
+        await harness.Context.SaveChangesAsync();
+
+        harness.Orders.Add(new BybitOrderData
+        {
+            OrderId = "o-1",
+            Symbol = "BTCUSDT",
+            Side = "Buy",
+            OrderStatus = "Filled",
+            AvgPrice = "60000",
+            CumExecQty = "0.1",
+            CreatedTime = Ms(-3)
+        });
+        harness.Orders.Add(new BybitOrderData
+        {
+            OrderId = "o-2",
+            Symbol = "NIGHTUSDT",
+            Side = "Buy",
+            OrderStatus = "Filled",
+            AvgPrice = "0.1",
+            CumExecQty = "100",
+            CreatedTime = Ms(-2)
+        });
+        harness.Orders.Add(new BybitOrderData
+        {
+            OrderId = "o-3",
+            Symbol = "ETHBRL",
+            Side = "Buy",
+            OrderStatus = "Filled",
+            AvgPrice = "15000",
+            CumExecQty = "1",
+            CreatedTime = Ms(-2)
+        });
+        harness.Deposits.Add(new BybitDepositWithdrawalRow { TxId = "d-1", Coin = "BRL", Amount = "100", Status = "3", SuccessAt = Ms(-1) });
+        harness.Deposits.Add(new BybitDepositWithdrawalRow { TxId = "d-2", Coin = "USDT", Amount = "100", Status = "3", SuccessAt = Ms(-1) });
+        harness.Deposits.Add(new BybitDepositWithdrawalRow { TxId = "d-3", Coin = "NEWX", Amount = "10", Status = "3", SuccessAt = Ms(-1) });
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue();
+        harness.CoinMarketCap.Verify(
+            c => c.GetQuotesBySymbols(It.Is<string[]>(symbols => symbols.OrderBy(s => s).SequenceEqual(new[] { "NEWX", "NIGHT" }))),
+            Times.Once);
     }
 }

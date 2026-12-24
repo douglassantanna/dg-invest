@@ -429,6 +429,61 @@ public class BybitOrderSyncServiceTests
         result.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task ProcessOrderAsync_WhenSymbolExistsInCryptosCatalog_ShouldCreateAssetWithoutCallingCoinMarketCap()
+    {
+        using var context = CreateContext();
+        context.Cryptos.Add(new Crypto("BNB", "BNB", "", 1839));
+        var account = new Account("Bybit", 1, EAccountType.Exchange, "Bybit", "UID-001");
+        context.Accounts.Add(account);
+        await context.SaveChangesAsync();
+        var coinMarketCap = new Mock<ICoinMarketCapService>();
+        var sut = CreateService(context, coinMarketCap: coinMarketCap.Object);
+
+        var result = await sut.ProcessOrderAsync(NewOrder("order-bnb-1", "BNBUSDT"), account, 1, "RestPoll", CancellationToken.None, null, applyCashBalance: false);
+
+        result.Should().BeTrue();
+        account.CryptoAssets.Should().ContainSingle(asset => asset.Symbol == "BNB" && asset.CoinMarketCapId == 1839);
+        coinMarketCap.Verify(c => c.GetQuoteBySymbol(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ProcessOrderAsync_WhenSymbolExistsOnAnotherAccount_ShouldReuseMetadataWithoutCallingCoinMarketCap()
+    {
+        using var context = CreateContext();
+        var otherAccount = new Account("Manual", 2, EAccountType.Manual);
+        otherAccount.AddCryptoAsset(new CryptoAsset("BNB", "BNB", "BNB", 1839)).IsSuccess.Should().BeTrue();
+        var account = new Account("Bybit", 1, EAccountType.Exchange, "Bybit", "UID-001");
+        context.Accounts.AddRange(otherAccount, account);
+        await context.SaveChangesAsync();
+        var coinMarketCap = new Mock<ICoinMarketCapService>();
+        var sut = CreateService(context, coinMarketCap: coinMarketCap.Object);
+
+        var result = await sut.ProcessOrderAsync(NewOrder("order-bnb-2", "BNBUSDT"), account, 1, "RestPoll", CancellationToken.None, null, applyCashBalance: false);
+
+        result.Should().BeTrue();
+        account.CryptoAssets.Should().ContainSingle(asset => asset.Symbol == "BNB" && asset.CoinMarketCapId == 1839);
+        coinMarketCap.Verify(c => c.GetQuoteBySymbol(It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ProcessDepositAsync_WhenCoinIsFiatLikeBrl_ShouldSkipWithoutCallingCoinMarketCap()
+    {
+        using var context = CreateContext();
+        var account = new Account("Bybit", 1, EAccountType.Exchange, "Bybit", "UID-001");
+        context.Accounts.Add(account);
+        await context.SaveChangesAsync();
+        var coinMarketCap = new Mock<ICoinMarketCapService>();
+        var sut = CreateService(context, coinMarketCap: coinMarketCap.Object);
+        var deposit = new BybitDepositWithdrawalRow { Coin = "BRL", Amount = "100", Status = "3", TxId = "pix-1", SuccessAt = "1790000000000" };
+
+        var result = await sut.ProcessDepositAsync(deposit, account, 1, CancellationToken.None, applyCashBalance: false);
+
+        result.Should().BeFalse();
+        account.CryptoAssets.Should().BeEmpty();
+        coinMarketCap.Verify(c => c.GetQuoteBySymbol(It.IsAny<string>()), Times.Never);
+    }
+
     [Theory]
     [InlineData("BTCBRL")]
     [InlineData("ETHBTC")]

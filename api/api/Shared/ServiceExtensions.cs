@@ -122,6 +122,7 @@ public static class ServiceExtensions
     public static IServiceCollection ConfigureFunctionServices(this IServiceCollection services, IConfiguration config)
     {
         services.AddTransient<IMarketDataService, MarketDataService>();
+        services.AddSingleton(TimeProvider.System);
         services.AddSingleton<ICoinMarketCapService, CoinMarketCapService>();
         services.AddSingleton<IEmailService, MailtrapEmailService>();
         services.AddScoped<IHealthAlertService, HealthAlertService>();
