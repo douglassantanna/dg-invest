@@ -64,14 +64,21 @@ public class SyncBybitOrders
                 return;
 
             var activeBackfillAccountIds = await GetActiveBackfillAccountIdsAsync(eligibleAccounts, cancellationToken);
+            var userOutcomes = CreateUserOutcomeMap(eligibleAccounts);
 
             // Phase 1: fast incremental sync for every account that is NOT running a historical backfill.
-            var rateLimited = await RunIncrementalSyncPhaseAsync(eligibleAccounts, activeBackfillAccountIds, cancellationToken);
+            var rateLimited = await RunIncrementalSyncPhaseAsync(
+                eligibleAccounts,
+                activeBackfillAccountIds,
+                userOutcomes,
+                cancellationToken);
 
             // Phase 2: fair round-robin backfill processing within a global window budget per tick.
             if (!rateLimited)
-                await RunBackfillPhaseAsync(eligibleAccounts, cancellationToken);
+                await RunBackfillPhaseAsync(eligibleAccounts, userOutcomes, cancellationToken);
 
+            // Finalize: persist one aggregated integration outcome per user across both phases.
+            await PersistUserCycleOutcomesAsync(userOutcomes, cancellationToken);
             await SendPendingPauseNotificationsAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -121,32 +128,37 @@ public class SyncBybitOrders
         return activeIds.ToHashSet();
     }
 
+    private static Dictionary<int, UserCycleOutcome> CreateUserOutcomeMap(IReadOnlyCollection<EligibleAccount> eligibleAccounts)
+        => eligibleAccounts
+            .GroupBy(account => account.UserId)
+            .ToDictionary(
+                group => group.Key,
+                group => new UserCycleOutcome(group.Key, group.Select(account => account.Id).ToList()));
+
     private async Task<bool> RunIncrementalSyncPhaseAsync(
         IReadOnlyCollection<EligibleAccount> eligibleAccounts,
         HashSet<int> activeBackfillAccountIds,
+        Dictionary<int, UserCycleOutcome> userOutcomes,
         CancellationToken cancellationToken)
     {
         foreach (var accountsByUser in eligibleAccounts.GroupBy(account => account.UserId))
         {
-            var allUserAccountIds = accountsByUser.Select(account => account.Id).ToList();
-            var incrementalAccountIds = allUserAccountIds
+            var incrementalAccountIds = accountsByUser
+                .Select(account => account.Id)
                 .Where(accountId => !activeBackfillAccountIds.Contains(accountId))
                 .ToList();
 
             if (incrementalAccountIds.Count == 0)
                 continue;
 
-            var rateLimited = await SyncUserIncrementalAccountsAsync(
-                accountsByUser.Key,
-                allUserAccountIds,
-                incrementalAccountIds,
-                cancellationToken);
+            var outcome = userOutcomes[accountsByUser.Key];
+            var rateLimited = await SyncUserIncrementalAccountsAsync(incrementalAccountIds, outcome, cancellationToken);
 
             // Release this user's accounts, assets and transactions before the next user.
             _context.ChangeTracker.Clear();
 
             // Bybit limits per IP, so every account would hit the same limit: stop the run and let the next one
-            // retry. Nothing is recorded, so a rate limit never counts toward the auto-pause.
+            // retry. Nothing is recorded for the rate-limited user, so rate limits never count toward auto-pause.
             if (rateLimited)
             {
                 _logger.LogWarning("SyncBybitOrders: Bybit rate limit reached during incremental sync; stopping this run, the next one retries");
@@ -158,15 +170,10 @@ public class SyncBybitOrders
     }
 
     private async Task<bool> SyncUserIncrementalAccountsAsync(
-        int userId,
-        IReadOnlyCollection<int> allUserAccountIds,
         IReadOnlyCollection<int> incrementalAccountIds,
+        UserCycleOutcome outcome,
         CancellationToken cancellationToken)
     {
-        BybitAccountSyncResult? classifiedFailure = null;
-        BybitAccountSyncResult? otherFailure = null;
-        int? failureAccountId = null;
-
         foreach (var accountId in incrementalAccountIds)
         {
             var account = await _context.Accounts.SingleOrDefaultAsync(candidate => candidate.Id == accountId, cancellationToken);
@@ -175,40 +182,27 @@ public class SyncBybitOrders
 
             var result = await _accountSyncService.SyncAsync(account, cancellationToken);
             if (result.FailureKind == BybitApiFailureKind.RateLimited)
-                return true;
-
-            if (result.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
             {
-                classifiedFailure = result;
-                failureAccountId = account.Id;
-                break;
+                outcome.MarkRateLimited();
+                return true;
             }
 
-            if (!result.IsSuccess && !result.IsSkipped)
-                otherFailure ??= result;
+            outcome.Record(account.Id, result);
+            if (result.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
+                break;
         }
-
-        if (classifiedFailure is not null)
-            await RecordIntegrationFailureAsync(userId, allUserAccountIds, classifiedFailure, failureAccountId, cancellationToken);
-        else if (otherFailure is not null)
-            await RecordNonTransportFailureAsync(userId, otherFailure, cancellationToken);
-        else
-            await RecordSuccessfulCycleAsync(userId, cancellationToken);
 
         return false;
     }
 
     private async Task RunBackfillPhaseAsync(
         IReadOnlyCollection<EligibleAccount> eligibleAccounts,
+        Dictionary<int, UserCycleOutcome> userOutcomes,
         CancellationToken cancellationToken)
     {
         var activeJobs = await GetActiveBackfillJobsForRoundRobinAsync(eligibleAccounts, cancellationToken);
         if (activeJobs.Count == 0)
             return;
-
-        var accountIdsByUser = eligibleAccounts
-            .GroupBy(account => account.UserId)
-            .ToDictionary(group => group.Key, group => (IReadOnlyCollection<int>)group.Select(a => a.Id).ToList());
 
         var remainingBudget = _backfillWindowsPerCycle;
         var remainingJobs = activeJobs.Count;
@@ -228,17 +222,25 @@ public class SyncBybitOrders
                 continue;
             }
 
-            var result = await _accountSyncService.ProcessBackfillJobAsync(account, job, cancellationToken, sliceBudget);
-            var userAccountIds = accountIdsByUser.GetValueOrDefault(account.UserId, [account.Id]);
+            var outcome = userOutcomes[account.UserId];
+            if (outcome.HasPermanentCredentialFailure)
+            {
+                remainingJobs--;
+                _context.ChangeTracker.Clear();
+                continue;
+            }
 
-            var rateLimited = await RecordBackfillOutcomeAsync(account.UserId, account.Id, userAccountIds, result, cancellationToken);
+            var result = await _accountSyncService.ProcessBackfillJobAsync(account, job, cancellationToken, sliceBudget);
             _context.ChangeTracker.Clear();
 
-            if (rateLimited)
+            if (result.FailureKind == BybitApiFailureKind.RateLimited)
             {
+                outcome.MarkRateLimited();
                 _logger.LogWarning("SyncBybitOrders: Bybit rate limit reached during backfill; stopping this run, the next one retries");
                 break;
             }
+
+            outcome.Record(account.Id, result);
 
             var windowsUsed = Math.Max(1, result.WindowsProcessed);
             remainingBudget -= windowsUsed;
@@ -264,28 +266,21 @@ public class SyncBybitOrders
             .ToListAsync(cancellationToken);
     }
 
-    private async Task<bool> RecordBackfillOutcomeAsync(
-        int userId,
-        int accountId,
-        IReadOnlyCollection<int> allUserAccountIds,
-        BybitAccountSyncResult result,
+    private async Task PersistUserCycleOutcomesAsync(
+        Dictionary<int, UserCycleOutcome> userOutcomes,
         CancellationToken cancellationToken)
     {
-        if (result.FailureKind == BybitApiFailureKind.RateLimited)
-            return true;
-
-        if (result.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
+        foreach (var outcome in userOutcomes.Values)
         {
-            await RecordIntegrationFailureAsync(userId, allUserAccountIds, result, accountId, cancellationToken);
-            return false;
+            if (outcome.ClassifiedFailure is not null)
+                await RecordIntegrationFailureAsync(outcome.UserId, outcome.AllAccountIds, outcome.ClassifiedFailure, outcome.FailureAccountId, cancellationToken);
+            else if (outcome.WasRateLimited)
+                continue;
+            else if (outcome.OtherFailure is not null)
+                await RecordNonTransportFailureAsync(outcome.UserId, outcome.OtherFailure, cancellationToken);
+            else if (outcome.AnySuccessOrSkip)
+                await RecordSuccessfulCycleAsync(outcome.UserId, cancellationToken);
         }
-
-        if (!result.IsSuccess && !result.IsSkipped)
-            await RecordNonTransportFailureAsync(userId, result, cancellationToken);
-        else if (result.IsSuccess)
-            await RecordSuccessfulCycleAsync(userId, cancellationToken);
-
-        return false;
     }
 
     private async Task RecordIntegrationFailureAsync(
@@ -415,4 +410,40 @@ public class SyncBybitOrders
 
     private sealed record EligibleAccount(int Id, int UserId);
     private sealed record ActiveBackfillJobRef(int JobId, int AccountId);
+
+    private sealed class UserCycleOutcome(int userId, IReadOnlyCollection<int> allAccountIds)
+    {
+        public int UserId { get; } = userId;
+        public IReadOnlyCollection<int> AllAccountIds { get; } = allAccountIds;
+        public BybitAccountSyncResult? ClassifiedFailure { get; private set; }
+        public int? FailureAccountId { get; private set; }
+        public BybitAccountSyncResult? OtherFailure { get; private set; }
+        public bool WasRateLimited { get; private set; }
+        public bool AnySuccessOrSkip { get; private set; }
+        public bool HasPermanentCredentialFailure => ClassifiedFailure?.FailureKind == BybitApiFailureKind.PermanentCredential;
+
+        public void MarkRateLimited() => WasRateLimited = true;
+
+        public void Record(int accountId, BybitAccountSyncResult result)
+        {
+            if (result.FailureKind is BybitApiFailureKind.Transport or BybitApiFailureKind.PermanentCredential)
+            {
+                if (ClassifiedFailure is null
+                    || (!HasPermanentCredentialFailure && result.FailureKind == BybitApiFailureKind.PermanentCredential))
+                {
+                    ClassifiedFailure = result;
+                    FailureAccountId = accountId;
+                }
+                return;
+            }
+
+            if (!result.IsSuccess && !result.IsSkipped)
+            {
+                OtherFailure ??= result;
+                return;
+            }
+
+            AnySuccessOrSkip = true;
+        }
+    }
 }

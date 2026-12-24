@@ -879,6 +879,58 @@ public class SyncBybitOrdersTests
     }
 
     [Fact]
+    public async Task Run_WhenIncrementalAccountFailsTransportAndBackfillSucceeds_PreservesTransportFailure()
+    {
+        var options = new DbContextOptionsBuilder<DataContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        await using var context = new DataContext(options);
+
+        var incrementalAccount = new Account("Main Bybit", 1, EAccountType.Exchange, "Bybit", "UID-1");
+        var backfillAccount = new Account("Sub Bybit", 1, EAccountType.Exchange, "Bybit", "UID-2");
+        var integration = new ExchangeIntegration(1, "Bybit");
+        context.Accounts.AddRange(incrementalAccount, backfillAccount);
+        context.ExchangeIntegrations.Add(integration);
+        await context.SaveChangesAsync();
+
+        var job = new ExchangeBackfillJob(
+            1,
+            backfillAccount.Id,
+            "Bybit",
+            new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+        context.ExchangeBackfillJobs.Add(job);
+        await context.SaveChangesAsync();
+
+        var accountSync = new Mock<IBybitAccountSyncService>();
+        accountSync.Setup(s => s.SyncAsync(It.Is<Account>(a => a.Id == incrementalAccount.Id), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(BybitAccountSyncResult.Failed("Bybit unreachable", 503, BybitApiFailureKind.Transport, "transport", "GET /v5/order/history"));
+        accountSync.Setup(s => s.ProcessBackfillJobAsync(
+                It.Is<Account>(a => a.Id == backfillAccount.Id),
+                It.Is<ExchangeBackfillJob>(j => j.Id == job.Id),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<int?>()))
+            .ReturnsAsync(BybitAccountSyncResult.Succeeded("In progress", windowsProcessed: 1));
+
+        var function = new SyncBybitOrders(
+            accountSync.Object,
+            Mock.Of<IKeyVaultService>(),
+            context,
+            Mock.Of<ILogger<SyncBybitOrders>>(),
+            EnabledConfiguration(),
+            Mock.Of<IEmailService>());
+        var functionContext = new Mock<FunctionContext>();
+        functionContext.SetupGet(x => x.CancellationToken).Returns(CancellationToken.None);
+
+        await function.Run(null!, functionContext.Object);
+
+        var updatedIntegration = await context.ExchangeIntegrations.AsNoTracking().SingleAsync();
+        updatedIntegration.ConsecutiveTransportFailures.Should().Be(1);
+        updatedIntegration.LastErrorCode.Should().Be("transport");
+    }
+
+    [Fact]
     public void Run_IsScheduledEveryMinute()
     {
         var trigger = typeof(SyncBybitOrders).GetMethod(nameof(SyncBybitOrders.Run))!
