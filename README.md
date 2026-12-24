@@ -302,7 +302,7 @@ Calculating everything from history alone is not viable: Bybit has many activity
 
 DG Invest uses the **average-cost method**:
 - A **buy** adds `quantity × price + fee` to the invested amount.
-- A **sell** removes cost at the current average price, so the average does not change.
+- A **sell** removes cost at the current average price, so the average does not change. During history replay, if a sell exceeds the known balance (e.g. missing earlier buys or transfers), the known coins leave first with their cost and balance/invested reset to zero so old cost does not contaminate later lots (applies to both `Legacy` and `Proportional`).
 
 How transfers and balance without history are treated depends on `CostBasisSettings:TransferCostPolicy` (API and Function App settings). It applies to Bybit and manual accounts alike:
 

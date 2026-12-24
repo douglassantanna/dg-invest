@@ -133,6 +133,8 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
             // An item that can never be imported (a coin CoinMarketCap does not know, unparseable data, a record
             // without an id) is logged as Failed and skipped, so it cannot block the account forever. Temporary
             // failures (network, database, CoinMarketCap outage) throw, fail the run and keep the checkpoint.
+            await PreWarmMissingEventSymbolsAsync(account, events, cancellationToken);
+
             var skipped = 0;
             string? lastOrderId = null;
 
@@ -250,6 +252,8 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
                     apiKey.Value, apiSecret.Value, region, (windowStart, windowEnd), dropOutsideWindow: true, account, cancellationToken));
                 windowStart = windowEnd;
             }
+
+            await PreWarmMissingEventSymbolsAsync(account, events, cancellationToken);
 
             var processed = 0;
             var skipped = 0;
@@ -460,36 +464,62 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
                 account.Id);
         }
 
-        foreach (var balance in currentBalances.Where(balance => balance.Value > 0 && !BybitCashBalance.IsCashCoin(balance.Key)))
-        {
-            if (account.CryptoAssets.Any(asset => asset.Symbol.Equals(balance.Key, StringComparison.OrdinalIgnoreCase)))
-                continue;
+        var missingSymbols = currentBalances
+            .Where(balance => balance.Value > 0
+                && !BybitCashBalance.IsCashCoin(balance.Key)
+                && !BybitCashBalance.IsFiatCoin(balance.Key))
+            .Select(balance => balance.Key.Trim().ToUpperInvariant())
+            .Where(symbol => !string.IsNullOrWhiteSpace(symbol)
+                && !account.CryptoAssets.Any(asset => asset.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-            try
+        if (missingSymbols.Count > 0)
+        {
+            var resolvedBySymbol = await FindKnownCryptoMetadataBatchAsync(missingSymbols, cancellationToken);
+            var unresolvedSymbols = missingSymbols
+                .Where(symbol => !resolvedBySymbol.ContainsKey(symbol))
+                .ToArray();
+
+            if (unresolvedSymbols.Length > 0)
             {
-                var quote = await _coinMarketCapService.GetQuoteBySymbol(balance.Key.ToUpperInvariant());
-                if (quote?.Data is null || !quote.Data.Any())
+                try
                 {
-                    _logger.LogWarning("Bybit balance reconciliation could not resolve CoinMarketCap metadata for {Symbol}", balance.Key);
+                    var quotes = await _coinMarketCapService.GetQuotesBySymbols(unresolvedSymbols);
+                    if (quotes?.Data is not null)
+                    {
+                        foreach (var kvp in quotes.Data)
+                        {
+                            if (kvp.Value is not null)
+                                resolvedBySymbol[kvp.Key] = (kvp.Value.Name, kvp.Value.Symbol, kvp.Value.Id);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "Bybit balance reconciliation failed to fetch CoinMarketCap metadata for {Count} symbol(s)",
+                        unresolvedSymbols.Length);
+                }
+            }
+
+            foreach (var symbol in missingSymbols)
+            {
+                if (!resolvedBySymbol.TryGetValue(symbol, out var metadata))
+                {
+                    _logger.LogWarning("Bybit balance reconciliation could not resolve CoinMarketCap metadata for {Symbol}", symbol);
                     continue;
                 }
 
-                var coin = quote.Data.First().Value;
-                var asset = new CryptoAsset(coin.Name, coin.Name, coin.Symbol, coin.Id);
+                var asset = new CryptoAsset(metadata.Name, metadata.Name, metadata.Symbol, metadata.CoinMarketCapId);
                 if (account.AddCryptoAsset(asset).IsSuccess)
                 {
                     cryptoAssets.Add(asset);
                     _logger.LogInformation(
                         "Bybit balance reconciliation created crypto asset {Symbol} (CMC ID {Id})",
-                        coin.Symbol,
-                        coin.Id);
+                        metadata.Symbol,
+                        metadata.CoinMarketCapId);
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex,
-                    "Bybit balance reconciliation failed to create crypto asset for {Symbol}",
-                    balance.Key);
             }
         }
 
@@ -1043,6 +1073,90 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
             account.Id,
             integration.LastErrorCode,
             integration.LastErrorEndpoint);
+    }
+
+    private async Task PreWarmMissingEventSymbolsAsync(
+        Account account,
+        IReadOnlyList<SyncEvent> events,
+        CancellationToken cancellationToken)
+    {
+        if (events.Count == 0)
+            return;
+
+        var candidateSymbols = events
+            .Select(ExtractEventCoinSymbol)
+            .Where(symbol => !string.IsNullOrWhiteSpace(symbol))
+            .Select(symbol => symbol!.Trim().ToUpperInvariant())
+            .Where(symbol => !BybitCashBalance.IsCashCoin(symbol)
+                && !BybitCashBalance.IsFiatCoin(symbol)
+                && !account.CryptoAssets.Any(asset => asset.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (candidateSymbols.Count == 0)
+            return;
+
+        var knownInDb = await FindKnownCryptoMetadataBatchAsync(candidateSymbols, cancellationToken);
+        var unresolved = candidateSymbols
+            .Where(symbol => !knownInDb.ContainsKey(symbol))
+            .ToArray();
+
+        if (unresolved.Length == 0)
+            return;
+
+        try
+        {
+            await _coinMarketCapService.GetQuotesBySymbols(unresolved);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "Bybit sync could not pre-warm CoinMarketCap metadata for {Count} symbol(s)",
+                unresolved.Length);
+        }
+    }
+
+    private async Task<Dictionary<string, (string Name, string Symbol, int CoinMarketCapId)>> FindKnownCryptoMetadataBatchAsync(
+        List<string> normalizedSymbols,
+        CancellationToken cancellationToken)
+    {
+        var resolved = new Dictionary<string, (string Name, string Symbol, int CoinMarketCapId)>(StringComparer.OrdinalIgnoreCase);
+        if (normalizedSymbols.Count == 0)
+            return resolved;
+
+        var catalogMatches = await _context.Cryptos
+            .AsNoTracking()
+            .Where(c => normalizedSymbols.Contains(c.Symbol.ToUpper()) && c.CoinMarketCapId > 0)
+            .Select(c => new { c.Name, c.Symbol, c.CoinMarketCapId })
+            .ToListAsync(cancellationToken);
+
+        foreach (var match in catalogMatches)
+            resolved.TryAdd(match.Symbol, (match.Name, match.Symbol, match.CoinMarketCapId));
+
+        return resolved;
+    }
+
+    private static string? ExtractEventCoinSymbol(SyncEvent syncEvent) => syncEvent.Value switch
+    {
+        BybitOrderData order => ExtractUsdQuotedBaseSymbol(order.Symbol),
+        BybitDepositWithdrawalRow row => row.Coin,
+        BybitInternalTransferRow transfer => transfer.Coin,
+        _ => null
+    };
+
+    private static string? ExtractUsdQuotedBaseSymbol(string symbol)
+    {
+        if (string.IsNullOrWhiteSpace(symbol))
+            return null;
+
+        var upper = symbol.Trim().ToUpperInvariant();
+        foreach (var quote in new[] { "USDT", "USDC", "USD" })
+        {
+            if (upper.EndsWith(quote, StringComparison.Ordinal) && upper.Length > quote.Length)
+                return upper[..^quote.Length];
+        }
+
+        return null;
     }
 
     private async Task<bool> IsIntegrationEnabledAsync(int userId, CancellationToken cancellationToken)

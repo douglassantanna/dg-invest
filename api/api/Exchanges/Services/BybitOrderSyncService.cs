@@ -720,17 +720,30 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         if (existing != null)
             return existing;
 
-        // Exceptions (CoinMarketCap outage, database error) propagate so the sync fails and retries the item later.
-        // Only an answer that the coin is unknown, or an asset the account rejects, returns null so the caller skips it.
-        var quote = await _coinMarketCapService.GetQuoteBySymbol(symbol.ToUpperInvariant());
-        if (quote?.Data == null || !quote.Data.Any())
+        if (BybitCashBalance.IsFiatCoin(symbol))
         {
-            _logger.LogDebug("Bybit sync: CoinMarketCap returned no data for symbol {Symbol}", symbol);
+            _logger.LogDebug("Bybit sync: skipping fiat symbol {Symbol} for crypto asset resolution", symbol);
             return null;
         }
 
-        var coin = quote.Data.First().Value;
-        var newAsset = new CryptoAsset(coin.Name, coin.Name, coin.Symbol, coin.Id);
+        var normalizedSymbol = symbol.Trim().ToUpperInvariant();
+        var metadata = await FindKnownCryptoMetadataAsync(normalizedSymbol, cancellationToken);
+        if (metadata is null)
+        {
+            // Exceptions (CoinMarketCap outage, database error) propagate so the sync fails and retries the item later.
+            // Only an answer that the coin is unknown, or an asset the account rejects, returns null so the caller skips it.
+            var quote = await _coinMarketCapService.GetQuoteBySymbol(normalizedSymbol);
+            if (quote?.Data == null || !quote.Data.Any())
+            {
+                _logger.LogDebug("Bybit sync: CoinMarketCap returned no data for symbol {Symbol}", symbol);
+                return null;
+            }
+
+            var coin = quote.Data.First().Value;
+            metadata = (coin.Name, coin.Symbol, coin.Id);
+        }
+
+        var newAsset = new CryptoAsset(metadata.Value.Name, metadata.Value.Name, metadata.Value.Symbol, metadata.Value.CoinMarketCapId);
         var addResult = account.AddCryptoAsset(newAsset);
 
         if (!addResult.IsSuccess)
@@ -742,8 +755,21 @@ public class BybitOrderSyncService : IBybitOrderSyncService
         _context.Accounts.Update(account);
         await _context.SaveChangesAsync(cancellationToken);
 
-        _logger.LogInformation("Bybit sync: auto-created crypto asset {Symbol} (CMC ID {Id})", coin.Symbol, coin.Id);
+        _logger.LogInformation("Bybit sync: auto-created crypto asset {Symbol} (CMC ID {Id})", metadata.Value.Symbol, metadata.Value.CoinMarketCapId);
         return newAsset;
+    }
+
+    private async Task<(string Name, string Symbol, int CoinMarketCapId)?> FindKnownCryptoMetadataAsync(
+        string normalizedSymbol,
+        CancellationToken cancellationToken)
+    {
+        var catalogCrypto = await _context.Cryptos
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Symbol.ToUpper() == normalizedSymbol && c.CoinMarketCapId > 0, cancellationToken);
+        if (catalogCrypto is not null)
+            return (catalogCrypto.Name, catalogCrypto.Symbol, catalogCrypto.CoinMarketCapId);
+
+        return null;
     }
 
     private async Task<List<string>> GetQuoteCurrenciesAsync()

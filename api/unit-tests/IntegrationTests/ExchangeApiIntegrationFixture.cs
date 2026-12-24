@@ -160,10 +160,16 @@ public sealed class FakeCoinMarketCapService : ICoinMarketCapService
     public Dictionary<string, Coin> CoinsBySymbol { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public Task<GetQuoteResponse> GetQuoteBySymbol(string symbol)
+        => GetQuotesBySymbols([symbol]);
+
+    public Task<GetQuoteResponse> GetQuotesBySymbols(string[] symbols)
     {
-        var data = CoinsBySymbol.TryGetValue(symbol, out var coin)
-            ? new Dictionary<string, Coin> { [symbol] = coin }
-            : new Dictionary<string, Coin>();
+        var data = new Dictionary<string, Coin>(StringComparer.OrdinalIgnoreCase);
+        foreach (var symbol in symbols.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim().ToUpperInvariant()).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (CoinsBySymbol.TryGetValue(symbol, out var coin))
+                data[symbol] = coin;
+        }
         return Task.FromResult(new GetQuoteResponse(new Status(0, null), data));
     }
 

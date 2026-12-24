@@ -1,0 +1,170 @@
+name: Stage to Master Release PR
+
+on:
+  push:
+    branches:
+      - stage
+  schedule:
+    # Every Monday at 12:00 UTC (09:00 BRT) — activates automatically once on master.
+    - cron: "0 12 * * 1"
+  workflow_dispatch:
+    inputs:
+      min_changes:
+        description: Minimum merged changes on stage ahead of master required to open a draft PR
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: stage-to-master-release-pr
+  cancel-in-progress: true
+
+jobs:
+  sync-release-pr:
+    name: Open or update stage → master draft PR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Open or update release draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MIN_CHANGES: ${{ github.event.inputs.min_changes }}
+          PUSH_THRESHOLD: "3"
+        run: |
+          set -euo pipefail
+
+          git fetch origin master stage
+
+          changes_list=$(git log origin/master..origin/stage --first-parent --pretty=format:'- %s (`%h`)')
+          if [ -z "$changes_list" ]; then
+            echo "stage and master are already in sync."
+            exit 0
+          fi
+
+          change_count=$(printf '%s\n' "$changes_list" | wc -l | tr -d ' ')
+          existing_pr=$(gh pr list --base master --head stage --state open --json number --jq '.[0].number // empty')
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            threshold="$PUSH_THRESHOLD"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_MIN_CHANGES" ]; then
+            threshold="$INPUT_MIN_CHANGES"
+          else
+            threshold="1"
+          fi
+
+          if [ -z "$existing_pr" ] && [ "$change_count" -lt "$threshold" ]; then
+            echo "stage is $change_count change(s) ahead of master (threshold: $threshold). Waiting."
+            exit 0
+          fi
+
+          migrations=$(git diff --name-only --diff-filter=A origin/master..origin/stage -- 'api/api/Data/Migrations/*.cs' \
+            | grep -vE '(Designer|ModelSnapshot)\.cs$' || true)
+
+          ci_infra_files=$(git diff --name-only origin/master..origin/stage -- '.github/workflows/' 'infra/' || true)
+
+          summary_file="/tmp/release-summary.md"
+          {
+            echo "<!-- release-summary:start -->"
+            echo "## Resumo"
+            echo ""
+            echo "\`stage\` está **$change_count mudança(s)** à frente de \`master\`."
+            echo ""
+            echo "## Mudanças incluídas"
+            echo ""
+            printf '%s\n' "$changes_list"
+            echo ""
+            echo "## Migrations novas"
+            echo ""
+            if [ -n "$migrations" ]; then
+              while IFS= read -r m; do
+                [ -n "$m" ] && echo "- \`$m\`"
+              done <<< "$migrations"
+            else
+              echo "- Nenhuma"
+            fi
+            echo ""
+            if [ -n "$ci_infra_files" ]; then
+              echo "## Mudanças em CI / Infra"
+              echo ""
+              while IFS= read -r f; do
+                [ -n "$f" ] && echo "- \`$f\`"
+              done <<< "$ci_infra_files"
+              echo ""
+            fi
+            echo "<!-- release-summary:end -->"
+          } > "$summary_file"
+
+          body_file="/tmp/release-pr-body.md"
+
+          if [ -n "$existing_pr" ]; then
+            existing_body_file="/tmp/existing-body.md"
+            gh pr view "$existing_pr" --json body --jq '.body // ""' > "$existing_body_file"
+
+            merge_result=$(python3 - "$existing_body_file" "$summary_file" "$body_file" <<'PY'
+          import re
+          import sys
+
+          existing_path, summary_path, out_path = sys.argv[1:4]
+          existing = open(existing_path, encoding="utf-8").read()
+          summary = open(summary_path, encoding="utf-8").read().strip()
+
+          pattern = re.compile(
+              r"<!-- release-summary:start -->.*?<!-- release-summary:end -->",
+              re.DOTALL,
+          )
+          if pattern.search(existing):
+              updated = pattern.sub(lambda _: summary, existing, count=1)
+          elif existing.strip():
+              updated = f"{summary}\n\n{existing.lstrip()}"
+          else:
+              updated = summary
+
+          if updated.strip() == existing.strip():
+              print("unchanged")
+          else:
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  fh.write(updated)
+              print("changed")
+          PY
+            )
+
+            if [ "$merge_result" = "unchanged" ]; then
+              echo "Release PR #$existing_pr summary is already up to date."
+              exit 0
+            fi
+
+            gh pr edit "$existing_pr" --body-file "$body_file"
+            echo "Updated summary section on existing release PR #$existing_pr ($change_count changes)."
+          else
+            {
+              cat "$summary_file"
+              echo ""
+              echo "## Checklist operacional de release"
+              echo ""
+              echo "- [ ] Validado no **STAGE** (24–48h sem erros nos logs)"
+              echo "- [ ] Se houver migrations: rodar queries pré-migration no banco PROD e confirmar \`Migrations__RemoteTrigger*\`"
+              echo "- [ ] Se houver novos secrets/env vars: configurar em PROD e no GitHub Environment \`production\`"
+              echo "- [ ] **Pausar (Stop)** a Function App de PROD antes do deploy"
+              echo "- [ ] Mergear este PR com **Merge commit** *(nunca Squash nem Rebase)*"
+              echo "- [ ] Rodar **Full Stack Deployment Pipeline** (\`Use workflow from: master\`, \`environment: production\`)"
+              echo "- [ ] **Religar (Start)** a Function App de PROD e validar login, saldos, preços e Bybit sync"
+            } > "$body_file"
+
+            gh pr create \
+              --draft \
+              --base master \
+              --head stage \
+              --title "Release: stage → master" \
+              --body-file "$body_file"
+            echo "Created draft release PR ($change_count changes)."
+          fi

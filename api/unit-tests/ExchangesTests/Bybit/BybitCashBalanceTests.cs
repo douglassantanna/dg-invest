@@ -8,10 +8,23 @@ public class BybitCashBalanceTests
     [Theory]
     [InlineData("USDT", true)]
     [InlineData("usdc", true)]
+    [InlineData("BRL", false)]
     [InlineData("ETH", false)]
     public void IsCashCoin_ShouldClassifyStablecoins(string symbol, bool expected)
     {
         BybitCashBalance.IsCashCoin(symbol).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("BRL", true)]
+    [InlineData("eur", true)]
+    [InlineData("USD", true)]
+    [InlineData("USDT", false)]
+    [InlineData("USDC", false)]
+    [InlineData("BNB", false)]
+    public void IsFiatCoin_ShouldClassifyFiatCurrencies(string symbol, bool expected)
+    {
+        BybitCashBalance.IsFiatCoin(symbol).Should().Be(expected);
     }
 
     [Fact]
