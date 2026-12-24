@@ -91,6 +91,12 @@ describe('Exchange management', () => {
     accountId: 101,
   }]);
 
+  const emptyBackfillHistory = response({
+    activeJob: null,
+    activeJobs: [],
+    history: [],
+  });
+
   const authenticate = () => {
     cy.visit('/');
     cy.window().then(win => {
@@ -98,23 +104,26 @@ describe('Exchange management', () => {
     });
   };
 
-  const visitBybit = () => {
+  const visitBybit = (backfillHistory = emptyBackfillHistory) => {
     cy.intercept('GET', `${api}/bybit/connection-groups`, groups()).as('connectionGroups');
     cy.intercept('GET', `${api}/bybit/sync-status`, statuses()).as('syncStatus');
     cy.intercept('GET', `${api}/bybit/sub-members`, subMembers).as('subMembers');
+    cy.intercept('GET', `${api}/bybit/backfill/history*`, backfillHistory).as('backfillHistory');
     authenticate();
     cy.visit('/#/exchanges/bybit');
     cy.wait('@connectionGroups');
     cy.wait('@syncStatus');
     cy.wait('@subMembers');
+    cy.wait('@backfillHistory');
   };
 
-  const visitAccount = () => {
+  const visitAccount = (backfillHistory = emptyBackfillHistory) => {
     cy.intercept('GET', `${api}/101`, accountDetail()).as('accountDetail');
     cy.intercept('GET', `${api}/101/transactions?limit=20`, transactions).as('transactions');
     cy.intercept('GET', `${api}/bybit/sync-logs/101`, logs).as('syncLogs');
     cy.intercept('GET', `${api}/bybit/connection-groups`, groups()).as('connectionGroups');
     cy.intercept('GET', `${api}/bybit/sub-members`, subMembers).as('subMembers');
+    cy.intercept('GET', `${api}/bybit/backfill/history*`, backfillHistory).as('backfillHistory');
     authenticate();
     cy.visit('/#/exchanges/bybit/101');
     cy.wait('@accountDetail');
@@ -122,9 +131,13 @@ describe('Exchange management', () => {
     cy.wait('@syncLogs');
     cy.wait('@connectionGroups');
     cy.wait('@subMembers');
+    cy.wait('@backfillHistory');
   };
 
-  beforeEach(() => cy.clearLocalStorage());
+  beforeEach(() => {
+    cy.clearLocalStorage();
+    cy.intercept('GET', `${api}/bybit/backfill/history*`, emptyBackfillHistory);
+  });
 
   it('routes from the exchange index to the Bybit integration', () => {
     cy.intercept('GET', `${api}/accounts`, response([])).as('exchangeAccounts');
@@ -455,5 +468,140 @@ describe('Exchange management', () => {
     cy.contains('button', 'Remove exchange account').click();
     cy.wait('@removeAccount');
     cy.contains('Subaccount removed').should('be.visible');
+  });
+
+  it('queues historical import asynchronously, polls live progress until completion, and shows import history', () => {
+    const queuedJob = {
+      id: 77,
+      accountId: 101,
+      accountName: 'Trading account',
+      exchange: 'Bybit',
+      status: 'Queued',
+      fromDateUtc: '2026-10-01T00:00:00Z',
+      toDateUtc: '2026-12-24T12:00:00Z',
+      cursorUtc: '2026-10-01T00:00:00Z',
+      progressPercent: 0,
+      createdAtUtc: '2026-12-24T12:00:00Z',
+      startedAtUtc: null,
+      updatedAtUtc: '2026-12-24T12:00:00Z',
+      completedAtUtc: null,
+      importedOrders: 0,
+      importedDeposits: 0,
+      importedWithdrawals: 0,
+      importedTransfers: 0,
+      totalImported: 0,
+      skippedItems: 0,
+      errorMessage: null,
+    };
+    const runningJob = {
+      ...queuedJob,
+      status: 'Running',
+      cursorUtc: '2026-11-12T00:00:00Z',
+      progressPercent: 50,
+      startedAtUtc: '2026-12-24T12:01:00Z',
+      importedOrders: 6,
+      totalImported: 6,
+    };
+    const completedJob = {
+      ...runningJob,
+      status: 'Completed',
+      cursorUtc: '2026-12-24T12:00:00Z',
+      progressPercent: 100,
+      completedAtUtc: '2026-12-24T12:03:00Z',
+      importedOrders: 10,
+      importedDeposits: 2,
+      totalImported: 12,
+      skippedItems: 1,
+    };
+
+    visitAccount();
+
+    let pollCount = 0;
+    cy.intercept('POST', `${api}/bybit/backfill/101`, request => {
+      expect(request.body).to.deep.equal({ fromDate: '2026-10-01' });
+      request.reply({
+        statusCode: 202,
+        body: { message: 'Bybit historical import queued successfully.', isSuccess: true, data: queuedJob },
+      });
+    }).as('queueBackfill');
+
+    cy.intercept('GET', `${api}/bybit/backfill/history*`, request => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        request.reply(response({ activeJob: runningJob, activeJobs: [runningJob], history: [runningJob] }));
+        return;
+      }
+      request.reply(response({ activeJob: null, activeJobs: [], history: [completedJob] }));
+    }).as('pollBackfillHistory');
+
+    cy.get('#backfill-from-date').type('2026-10-01');
+    cy.contains('button', 'Import history').click();
+    cy.wait('@queueBackfill');
+
+    cy.get('[data-testid="active-backfill-banner"]').should('be.visible').and('contain', 'Queued');
+    cy.contains('button', 'Import in progress').should('be.disabled');
+    cy.contains('button', 'Sync now').should('be.disabled');
+
+    cy.wait('@pollBackfillHistory', { timeout: 10000 });
+    cy.get('[data-testid="active-backfill-banner"]').should('contain', 'Importing...').and('contain', '50%');
+
+    cy.wait('@pollBackfillHistory', { timeout: 10000 });
+    cy.get('[data-testid="active-backfill-banner"]').should('not.exist');
+    cy.get('[data-testid="backfill-history-section"]')
+      .should('contain', '1 run')
+      .and('contain', '2026-10-01 → 2026-12-24')
+      .and('contain', 'Completed')
+      .and('contain', '12 imported (10 orders, 2 deposits) · 1 skipped');
+    cy.contains('button', 'Sync now').should('not.be.disabled');
+  });
+
+  it('displays active import badge and consolidated import history on the Bybit integration page', () => {
+    const runningJob = {
+      id: 88,
+      accountId: 101,
+      accountName: 'Trading account',
+      exchange: 'Bybit',
+      status: 'Running',
+      fromDateUtc: '2026-11-01T00:00:00Z',
+      toDateUtc: '2026-12-24T12:00:00Z',
+      cursorUtc: '2026-11-28T00:00:00Z',
+      progressPercent: 42,
+      createdAtUtc: '2026-12-24T12:00:00Z',
+      startedAtUtc: '2026-12-24T12:01:00Z',
+      updatedAtUtc: '2026-12-24T12:02:00Z',
+      completedAtUtc: null,
+      importedOrders: 4,
+      importedDeposits: 1,
+      importedWithdrawals: 0,
+      importedTransfers: 0,
+      totalImported: 5,
+      skippedItems: 0,
+      errorMessage: null,
+    };
+    const failedJob = {
+      ...runningJob,
+      id: 87,
+      status: 'Failed',
+      progressPercent: 15,
+      completedAtUtc: '2026-12-20T10:05:00Z',
+      totalImported: 0,
+      importedOrders: 0,
+      importedDeposits: 0,
+      errorMessage: 'API key is invalid',
+    };
+
+    visitBybit(response({
+      activeJob: runningJob,
+      activeJobs: [runningJob],
+      history: [runningJob, failedJob],
+    }));
+
+    cy.contains('Importing... · 42%').should('be.visible');
+    cy.get('[data-testid="integration-backfill-history"]')
+      .should('contain', 'Historical imports')
+      .and('contain', '2 runs')
+      .and('contain', 'Trading account')
+      .and('contain', 'Failed')
+      .and('contain', 'API key is invalid');
   });
 });

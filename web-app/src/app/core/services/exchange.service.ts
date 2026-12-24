@@ -2,12 +2,14 @@ import { HttpClient, HttpParams } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 import { environment } from 'src/environments/environment.development';
+import { silentHttpContext } from '../interceptors/loading.interceptor';
 import { Response } from '../models/response';
 import { SyncStatusDto } from '../models/sync-status';
 import { SyncLogEntry } from '../models/sync-log-entry';
 import { BybitSubMemberDto } from '../models/bybit-sub-member';
 import { CredentialsStatusDto } from '../models/credentials-status';
 import { BybitConnectionGroupDto } from '../models/bybit-connection-group';
+import { BybitBackfillHistoryResponse, ExchangeBackfillJobDto } from '../models/bybit-backfill';
 import { ExchangeAccountDetailDto, ExchangeAccountDto, ExchangeTransactionDto } from '../models/exchange-account';
 
 const url = `${environment.apiUrl}/Exchange`;
@@ -32,13 +34,14 @@ export class ExchangeService {
     return this.http.get<Response<ExchangeAccountDto[]>>(`${url}/accounts`);
   }
 
-  getExchangeAccountDetail(accountId: number): Observable<Response<ExchangeAccountDetailDto>> {
-    return this.http.get<Response<ExchangeAccountDetailDto>>(`${url}/${accountId}`);
+  getExchangeAccountDetail(accountId: number, silent = false): Observable<Response<ExchangeAccountDetailDto>> {
+    return this.http.get<Response<ExchangeAccountDetailDto>>(`${url}/${accountId}`, this.requestOptions(silent));
   }
 
-  getExchangeTransactions(accountId: number, limit = 20): Observable<Response<ExchangeTransactionDto[]>> {
+  getExchangeTransactions(accountId: number, limit = 20, silent = false): Observable<Response<ExchangeTransactionDto[]>> {
     return this.http.get<Response<ExchangeTransactionDto[]>>(`${url}/${accountId}/transactions`, {
       params: new HttpParams().set('limit', limit),
+      ...this.requestOptions(silent),
     });
   }
 
@@ -54,12 +57,23 @@ export class ExchangeService {
     return this.http.post<Response<any>>(`${url}/bybit/sync/${accountId}`, {});
   }
 
-  backfillBybitAccount(accountId: number, fromDate: string): Observable<Response<any>> {
-    return this.http.post<Response<any>>(`${url}/bybit/backfill/${accountId}`, { fromDate });
+  backfillBybitAccount(accountId: number, fromDate: string): Observable<Response<ExchangeBackfillJobDto>> {
+    return this.http.post<Response<ExchangeBackfillJobDto>>(`${url}/bybit/backfill/${accountId}`, { fromDate });
   }
 
-  getBybitSubMembers(): Observable<Response<BybitSubMemberDto[]>> {
-    return this.http.get<Response<BybitSubMemberDto[]>>(`${url}/bybit/sub-members`);
+  getBybitBackfillHistory(accountId?: number, limit = 50, silent = false): Observable<Response<BybitBackfillHistoryResponse>> {
+    let params = new HttpParams().set('limit', limit);
+    if (accountId !== undefined) {
+      params = params.set('accountId', accountId);
+    }
+    return this.http.get<Response<BybitBackfillHistoryResponse>>(`${url}/bybit/backfill/history`, {
+      params,
+      ...this.requestOptions(silent),
+    });
+  }
+
+  getBybitSubMembers(silent = false): Observable<Response<BybitSubMemberDto[]>> {
+    return this.http.get<Response<BybitSubMemberDto[]>>(`${url}/bybit/sub-members`, this.requestOptions(silent));
   }
 
   mapBybitAccount(accountId: number, externalId: string): Observable<Response<any>> {
@@ -74,18 +88,21 @@ export class ExchangeService {
     return this.http.delete<Response<any>>(`${url}/bybit/credentials/${accountId}`);
   }
 
-  getSyncStatuses(): Observable<Response<SyncStatusDto[]>> {
-    return this.http.get<Response<SyncStatusDto[]>>(`${url}/bybit/sync-status`);
+  getSyncStatuses(silent = false): Observable<Response<SyncStatusDto[]>> {
+    return this.http.get<Response<SyncStatusDto[]>>(`${url}/bybit/sync-status`, this.requestOptions(silent));
   }
 
-  getSyncLogs(accountId: number, date?: string): Observable<Response<SyncLogEntry[]>> {
+  getSyncLogs(accountId: number, date?: string, silent = false): Observable<Response<SyncLogEntry[]>> {
     let params = new HttpParams();
     if (date) params = params.set('date', date);
-    return this.http.get<Response<SyncLogEntry[]>>(`${url}/bybit/sync-logs/${accountId}`, { params });
+    return this.http.get<Response<SyncLogEntry[]>>(`${url}/bybit/sync-logs/${accountId}`, {
+      params,
+      ...this.requestOptions(silent),
+    });
   }
 
-  getBybitConnectionGroups(): Observable<Response<BybitConnectionGroupDto[]>> {
-    return this.http.get<Response<BybitConnectionGroupDto[]>>(`${url}/bybit/connection-groups`);
+  getBybitConnectionGroups(silent = false): Observable<Response<BybitConnectionGroupDto[]>> {
+    return this.http.get<Response<BybitConnectionGroupDto[]>>(`${url}/bybit/connection-groups`, this.requestOptions(silent));
   }
 
   testBybitConnection(accountId: number): Observable<Response<any>> {
@@ -98,5 +115,9 @@ export class ExchangeService {
 
   renameBybitAccount(accountId: number, name: string): Observable<Response<any>> {
     return this.http.put<Response<any>>(`${url}/bybit/name/${accountId}`, { name });
+  }
+
+  private requestOptions(silent: boolean) {
+    return silent ? { context: silentHttpContext() } : {};
   }
 }
