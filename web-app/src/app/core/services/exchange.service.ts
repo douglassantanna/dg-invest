@@ -8,6 +8,7 @@ import { SyncLogEntry } from '../models/sync-log-entry';
 import { BybitSubMemberDto } from '../models/bybit-sub-member';
 import { CredentialsStatusDto } from '../models/credentials-status';
 import { BybitConnectionGroupDto } from '../models/bybit-connection-group';
+import { BybitBackfillHistoryResponse, ExchangeBackfillJobDto } from '../models/bybit-backfill';
 import { ExchangeAccountDetailDto, ExchangeAccountDto, ExchangeTransactionDto } from '../models/exchange-account';
 
 const url = `${environment.apiUrl}/Exchange`;
@@ -54,8 +55,16 @@ export class ExchangeService {
     return this.http.post<Response<any>>(`${url}/bybit/sync/${accountId}`, {});
   }
 
-  backfillBybitAccount(accountId: number, fromDate: string): Observable<Response<any>> {
-    return this.http.post<Response<any>>(`${url}/bybit/backfill/${accountId}`, { fromDate });
+  backfillBybitAccount(accountId: number, fromDate: string): Observable<Response<ExchangeBackfillJobDto>> {
+    return this.http.post<Response<ExchangeBackfillJobDto>>(`${url}/bybit/backfill/${accountId}`, { fromDate });
+  }
+
+  getBybitBackfillHistory(accountId?: number, limit = 50): Observable<Response<BybitBackfillHistoryResponse>> {
+    let params = new HttpParams().set('limit', limit);
+    if (accountId !== undefined) {
+      params = params.set('accountId', accountId);
+    }
+    return this.http.get<Response<BybitBackfillHistoryResponse>>(`${url}/bybit/backfill/history`, { params });
   }
 
   getBybitSubMembers(): Observable<Response<BybitSubMemberDto[]>> {
