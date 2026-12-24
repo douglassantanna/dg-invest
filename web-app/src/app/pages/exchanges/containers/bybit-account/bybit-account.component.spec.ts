@@ -1,7 +1,13 @@
+import { HttpRequest, HttpResponse } from '@angular/common/http';
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
-import { of } from 'rxjs';
+import { Subject, of, throwError } from 'rxjs';
+import {
+  loadingInterceptor,
+  silentHttpContext,
+} from 'src/app/core/interceptors/loading.interceptor';
+import { LoadingService } from 'src/app/core/services/loading.service';
 import {
   BACKFILL_POLL_INTERVAL_MS,
   BybitBackfillHistoryResponse,
@@ -175,5 +181,83 @@ describe('BybitAccountComponent (async historical import)', () => {
 
     expect(formatBackfillPeriod(job)).toBe('2026-10-01 → 2026-12-24');
     expect(formatBackfillSummary(job)).toBe('11 imported (8 orders, 1 deposit, 2 transfers) · 1 skipped');
+  });
+
+  it('cancels in-flight polling requests on destroy without restarting polling', fakeAsync(() => {
+    const activeJob = makeJob({ status: 'Running', progressPercent: 25 });
+    const inFlightPoll$ = new Subject<{ data: BybitBackfillHistoryResponse; isSuccess: boolean; message: string }>();
+    let unsubscribed = false;
+
+    exchangeService.getBybitBackfillHistory.and.returnValues(
+      historyResponse({ activeJob, activeJobs: [activeJob], history: [activeJob] }),
+      inFlightPoll$.pipe() as any,
+    );
+
+    const originalSubscribe = inFlightPoll$.subscribe.bind(inFlightPoll$);
+    spyOn(inFlightPoll$, 'subscribe').and.callFake((...args: any[]) => {
+      const sub = (originalSubscribe as any)(...args);
+      sub.add(() => { unsubscribed = true; });
+      return sub;
+    });
+
+    fixture.detectChanges();
+    tick(BACKFILL_POLL_INTERVAL_MS);
+    expect(exchangeService.getBybitBackfillHistory).toHaveBeenCalledWith(101, 50, true);
+
+    fixture.destroy();
+    expect(unsubscribed).toBeTrue();
+
+    inFlightPoll$.next({
+      data: { activeJob, activeJobs: [activeJob], history: [activeJob] },
+      isSuccess: true,
+      message: '',
+    });
+    const callsAtDestroy = exchangeService.getBybitBackfillHistory.calls.count();
+    tick(BACKFILL_POLL_INTERVAL_MS * 3);
+    expect(exchangeService.getBybitBackfillHistory.calls.count()).toBe(callsAtDestroy);
+  }));
+
+  it('preserves active backfill state and polling when history reload fails transiently', fakeAsync(() => {
+    const runningJob = makeJob({ status: 'Running', progressPercent: 40 });
+    exchangeService.getBybitBackfillHistory.and.returnValues(
+      historyResponse({ activeJob: runningJob, activeJobs: [runningJob], history: [runningJob] }),
+      throwError(() => new Error('transient network error')),
+      historyResponse({ activeJob: runningJob, activeJobs: [runningJob], history: [runningJob] }),
+    );
+
+    fixture.detectChanges();
+    expect(component.activeBackfillJob?.id).toBe(runningJob.id);
+
+    component.load();
+    expect(component.activeBackfillJob?.id).toBe(runningJob.id);
+    expect(component.hasActiveBackfill).toBeTrue();
+
+    tick(BACKFILL_POLL_INTERVAL_MS);
+    expect(exchangeService.getBybitBackfillHistory).toHaveBeenCalledTimes(3);
+    fixture.destroy();
+  }));
+
+  it('skips the global loading overlay when silentHttpContext is attached', () => {
+    const loadingService = TestBed.inject(LoadingService);
+    const showSpy = spyOn(loadingService, 'show');
+    const hideSpy = spyOn(loadingService, 'hide');
+
+    const silentReq = new HttpRequest('GET', '/api/Exchange/bybit/backfill/history', {
+      context: silentHttpContext(),
+    });
+    TestBed.runInInjectionContext(() =>
+      loadingInterceptor(silentReq, () => of(new HttpResponse({ status: 200 })))
+    ).subscribe();
+
+    expect(showSpy).not.toHaveBeenCalled();
+    expect(hideSpy).not.toHaveBeenCalled();
+
+    const normalReq = new HttpRequest('GET', '/api/Exchange/101');
+    TestBed.runInInjectionContext(() =>
+      loadingInterceptor(normalReq, () => of(new HttpResponse({ status: 200 })))
+    ).subscribe();
+
+    expect(showSpy).toHaveBeenCalledTimes(1);
+    expect(hideSpy).toHaveBeenCalledTimes(1);
   });
 });

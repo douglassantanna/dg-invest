@@ -38,6 +38,7 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
   private destroy$ = new Subject<void>();
   private stopPolling$ = new Subject<void>();
   private polling = false;
+  private destroyed = false;
   private hadActiveJobs = false;
   private toastTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -64,6 +65,7 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.stopBackfillPolling();
     this.stopPolling$.complete();
     this.destroy$.next();
@@ -94,15 +96,16 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
   }
 
   load(showSpinner = true): void {
+    const silent = !showSpinner;
     if (showSpinner) {
       this.loading = true;
       this.loadError = '';
     }
     forkJoin({
-      groups: this.exchangeService.getBybitConnectionGroups().pipe(catchError((error: HttpErrorResponse) => of(this.errorResponse(error)))),
-      statuses: this.exchangeService.getSyncStatuses().pipe(catchError(() => of({ data: [], isSuccess: true, message: 'ok' } as Response<SyncStatusDto[]>))),
-      subMembers: this.exchangeService.getBybitSubMembers().pipe(catchError(() => of({ data: [], isSuccess: true, message: 'ok' } as Response<BybitSubMemberDto[]>))),
-      backfillHistory: this.exchangeService.getBybitBackfillHistory().pipe(catchError(() => of(this.emptyBackfillHistoryResponse()))),
+      groups: this.exchangeService.getBybitConnectionGroups(silent).pipe(catchError((error: HttpErrorResponse) => of(this.errorResponse(error)))),
+      statuses: this.exchangeService.getSyncStatuses(silent).pipe(catchError(() => of({ data: [], isSuccess: true, message: 'ok' } as Response<SyncStatusDto[]>))),
+      subMembers: this.exchangeService.getBybitSubMembers(silent).pipe(catchError(() => of({ data: [], isSuccess: true, message: 'ok' } as Response<BybitSubMemberDto[]>))),
+      backfillHistory: this.exchangeService.getBybitBackfillHistory(undefined, 50, silent).pipe(catchError(() => of(null))),
     })
       .pipe(takeUntil(this.destroy$))
       .subscribe(({ groups, statuses, subMembers, backfillHistory }) => {
@@ -112,7 +115,9 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
         this.groups = (groups.data ?? []) as BybitConnectionGroupDto[];
         this.integrationState = this.groups[0] ?? null;
         this.subMembers = subMembers.data ?? [];
-        this.applyBackfillHistory(backfillHistory.data, false);
+        if (backfillHistory?.isSuccess && backfillHistory.data) {
+          this.applyBackfillHistory(backfillHistory.data, false);
+        }
         if (!groups.isSuccess) {
           if (showSpinner) {
             this.loadError = groups.message || 'Failed to load Bybit accounts';
@@ -291,13 +296,13 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
   }
 
   private startBackfillPolling(): void {
-    if (this.polling) return;
+    if (this.polling || this.destroyed) return;
     this.polling = true;
     timer(BACKFILL_POLL_INTERVAL_MS, BACKFILL_POLL_INTERVAL_MS)
       .pipe(
+        switchMap(() => this.exchangeService.getBybitBackfillHistory(undefined, 50, true).pipe(catchError(() => of(null)))),
         takeUntil(this.stopPolling$),
         takeUntil(this.destroy$),
-        switchMap(() => this.exchangeService.getBybitBackfillHistory().pipe(catchError(() => of(null)))),
       )
       .subscribe(response => {
         if (response?.isSuccess && response.data) {
@@ -316,14 +321,6 @@ export class BybitIntegrationComponent implements OnInit, OnDestroy {
     this.apiKey = '';
     this.apiSecret = '';
     this.masterUid = '';
-  }
-
-  private emptyBackfillHistoryResponse(): Response<BybitBackfillHistoryResponse> {
-    return {
-      data: { activeJob: null, activeJobs: [], history: [] },
-      isSuccess: true,
-      message: 'ok',
-    };
   }
 
   private errorResponse(error: HttpErrorResponse): Response<BybitConnectionGroupDto[]> {

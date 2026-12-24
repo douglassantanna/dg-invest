@@ -515,7 +515,6 @@ describe('Exchange management', () => {
     };
 
     visitAccount();
-    cy.clock();
 
     let pollCount = 0;
     cy.intercept('POST', `${api}/bybit/backfill/101`, request => {
@@ -543,12 +542,10 @@ describe('Exchange management', () => {
     cy.contains('button', 'Import in progress').should('be.disabled');
     cy.contains('button', 'Sync now').should('be.disabled');
 
-    cy.tick(6000);
-    cy.wait('@pollBackfillHistory');
+    cy.wait('@pollBackfillHistory', { timeout: 10000 });
     cy.get('[data-testid="active-backfill-banner"]').should('contain', 'Importing...').and('contain', '50%');
 
-    cy.tick(6000);
-    cy.wait('@pollBackfillHistory');
+    cy.wait('@pollBackfillHistory', { timeout: 10000 });
     cy.get('[data-testid="active-backfill-banner"]').should('not.exist');
     cy.get('[data-testid="backfill-history-section"]')
       .should('contain', '1 run')

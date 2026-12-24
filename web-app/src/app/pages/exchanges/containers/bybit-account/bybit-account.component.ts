@@ -35,6 +35,7 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
   private destroy$ = new Subject<void>();
   private stopPolling$ = new Subject<void>();
   private polling = false;
+  private destroyed = false;
   private trackedActiveJobId: number | null = null;
   private toastTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -70,6 +71,7 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.stopBackfillPolling();
     this.stopPolling$.complete();
     this.destroy$.next();
@@ -96,17 +98,18 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
   }
 
   load(showSpinner = true): void {
+    const silent = !showSpinner;
     if (showSpinner) {
       this.loading = true;
       this.loadError = '';
     }
     forkJoin({
-      detail: this.exchangeService.getExchangeAccountDetail(this.accountId).pipe(catchError((error: HttpErrorResponse) => of(this.failedResponse<ExchangeAccountDetailDto>(error, 'Could not load exchange account')))),
-      transactions: this.exchangeService.getExchangeTransactions(this.accountId).pipe(catchError(() => of(this.emptyResponse<ExchangeTransactionDto[]>()))),
-      logs: this.exchangeService.getSyncLogs(this.accountId).pipe(catchError(() => of(this.emptyResponse<SyncLogEntry[]>()))),
-      groups: this.exchangeService.getBybitConnectionGroups().pipe(catchError(() => of(this.emptyResponse<BybitConnectionGroupDto[]>()))),
-      subMembers: this.exchangeService.getBybitSubMembers().pipe(catchError(() => of(this.emptyResponse<BybitSubMemberDto[]>()))),
-      backfillHistory: this.exchangeService.getBybitBackfillHistory(this.accountId).pipe(catchError(() => of(this.emptyBackfillHistoryResponse()))),
+      detail: this.exchangeService.getExchangeAccountDetail(this.accountId, silent).pipe(catchError((error: HttpErrorResponse) => of(this.failedResponse<ExchangeAccountDetailDto>(error, 'Could not load exchange account')))),
+      transactions: this.exchangeService.getExchangeTransactions(this.accountId, 20, silent).pipe(catchError(() => of(this.emptyResponse<ExchangeTransactionDto[]>()))),
+      logs: this.exchangeService.getSyncLogs(this.accountId, undefined, silent).pipe(catchError(() => of(this.emptyResponse<SyncLogEntry[]>()))),
+      groups: this.exchangeService.getBybitConnectionGroups(silent).pipe(catchError(() => of(this.emptyResponse<BybitConnectionGroupDto[]>()))),
+      subMembers: this.exchangeService.getBybitSubMembers(silent).pipe(catchError(() => of(this.emptyResponse<BybitSubMemberDto[]>()))),
+      backfillHistory: this.exchangeService.getBybitBackfillHistory(this.accountId, 50, silent).pipe(catchError(() => of(null))),
     })
       .pipe(takeUntil(this.destroy$))
       .subscribe(({ detail, transactions, logs, groups, subMembers, backfillHistory }) => {
@@ -131,7 +134,9 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
         if (showSpinner) {
           this.selectedExternalId = this.connectionRow?.externalId ?? '';
         }
-        this.applyBackfillHistory(backfillHistory.data, false);
+        if (backfillHistory?.isSuccess && backfillHistory.data) {
+          this.applyBackfillHistory(backfillHistory.data, false);
+        }
       });
   }
 
@@ -345,7 +350,7 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
   }
 
   private refreshBackfillHistory(notifyTransition: boolean): void {
-    this.exchangeService.getBybitBackfillHistory(this.accountId)
+    this.exchangeService.getBybitBackfillHistory(this.accountId, 50, true)
       .pipe(catchError(() => of(null)), takeUntil(this.destroy$))
       .subscribe(response => {
         if (response?.isSuccess && response.data) {
@@ -384,13 +389,13 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
   }
 
   private startBackfillPolling(): void {
-    if (this.polling) return;
+    if (this.polling || this.destroyed) return;
     this.polling = true;
     timer(BACKFILL_POLL_INTERVAL_MS, BACKFILL_POLL_INTERVAL_MS)
       .pipe(
+        switchMap(() => this.exchangeService.getBybitBackfillHistory(this.accountId, 50, true).pipe(catchError(() => of(null)))),
         takeUntil(this.stopPolling$),
         takeUntil(this.destroy$),
-        switchMap(() => this.exchangeService.getBybitBackfillHistory(this.accountId).pipe(catchError(() => of(null)))),
       )
       .subscribe(response => {
         if (response?.isSuccess && response.data) {
@@ -412,14 +417,6 @@ export class BybitAccountComponent implements OnInit, OnDestroy {
 
   private emptyResponse<T>(): Response<T> {
     return { data: [], isSuccess: true, message: 'ok' };
-  }
-
-  private emptyBackfillHistoryResponse(): Response<BybitBackfillHistoryResponse> {
-    return {
-      data: { activeJob: null, activeJobs: [], history: [] },
-      isSuccess: true,
-      message: 'ok',
-    };
   }
 
   private failedResponse<T>(error: HttpErrorResponse, fallback: string): Response<T> {
