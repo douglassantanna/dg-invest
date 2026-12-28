@@ -1584,6 +1584,105 @@ public class ExchangeControllerIntegrationTests
         historyItem.GetProperty("progressPercent").GetInt32().Should().Be(100);
     }
 
+    [Fact]
+    public async Task BybitDcaBotImport_ImportsRawBybitJsonIntoManualAccountIdempotentlyAndRejectsExchangeAccount()
+    {
+        var (userId, exchangeAccountId) = await CreateExchangeSyncAccountAsync();
+        int manualAccountId;
+        using (var scope = _fixture.Factory.Services.CreateScope())
+        {
+            var context = scope.ServiceProvider.GetRequiredService<DataContext>();
+            var manualAccount = new Account("Bybit DCA Bot", userId, EAccountType.Manual);
+            context.Accounts.Add(manualAccount);
+            if (!await context.Cryptos.AnyAsync(c => c.Symbol == "BTC"))
+                context.Cryptos.Add(new Crypto("Bitcoin", "BTC", string.Empty, 1));
+            await context.SaveChangesAsync();
+            manualAccountId = manualAccount.Id;
+        }
+
+        const string rawBybitPayload = """
+        {
+          "ret_code": 0,
+          "ret_msg": "",
+          "result": {
+            "status_code": 200,
+            "orders": [
+              {
+                "investment_id": "115",
+                "side": "BUY",
+                "execution_time": "1792879807",
+                "symbol": "BTCUSDT",
+                "avg_price": "80459.5",
+                "executed_quantity": "0.001242",
+                "executed_amount": "99.930699",
+                "quote_coin": "USDT",
+                "base_coin": "BTC"
+              },
+              {
+                "investment_id": "114",
+                "side": "BUY",
+                "execution_time": "1792793407",
+                "symbol": "BTCUSDT",
+                "avg_price": "81336.5",
+                "executed_quantity": "0.001229",
+                "executed_amount": "99.9625585",
+                "quote_coin": "USDT",
+                "base_coin": "BTC"
+              }
+            ],
+            "total": 2
+          }
+        }
+        """;
+
+        using var client = _fixture.Factory.CreateAuthenticatedClient(userId);
+
+        // Must reject Exchange-synced accounts
+        using var exchangeRequest = new StringContent(rawBybitPayload, System.Text.Encoding.UTF8, "application/json");
+        var exchangeResponse = await client.PostAsync($"/api/Exchange/bybit/dca-bot/import/{exchangeAccountId}", exchangeRequest);
+        exchangeResponse.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        // First import into manual account creates auto-deposit at earliest buy date + both BTC buys
+        using var firstRequest = new StringContent(rawBybitPayload, System.Text.Encoding.UTF8, "application/json");
+        var firstResponse = await client.PostAsync($"/api/Exchange/bybit/dca-bot/import/{manualAccountId}", firstRequest);
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var firstJson = JsonDocument.Parse(await firstResponse.Content.ReadAsStringAsync());
+        var firstData = firstJson.RootElement.GetProperty("data");
+        firstData.GetProperty("importedCount").GetInt32().Should().Be(2);
+        firstData.GetProperty("duplicateCount").GetInt32().Should().Be(0);
+        firstData.GetProperty("autoDepositedAmount").GetDecimal().Should().Be(199.8932575m);
+        firstData.GetProperty("accountBalanceAfter").GetDecimal().Should().Be(0m);
+
+        // Second import of identical payload is idempotent (0 imported, 2 duplicates, 0 auto-deposit)
+        using var secondRequest = new StringContent(rawBybitPayload, System.Text.Encoding.UTF8, "application/json");
+        var secondResponse = await client.PostAsync($"/api/Exchange/bybit/dca-bot/import/{manualAccountId}", secondRequest);
+        secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var secondJson = JsonDocument.Parse(await secondResponse.Content.ReadAsStringAsync());
+        var secondData = secondJson.RootElement.GetProperty("data");
+        secondData.GetProperty("importedCount").GetInt32().Should().Be(0);
+        secondData.GetProperty("duplicateCount").GetInt32().Should().Be(2);
+        secondData.GetProperty("autoDepositedAmount").GetDecimal().Should().Be(0m);
+
+        using (var verifyScope = _fixture.Factory.Services.CreateScope())
+        {
+            var context = verifyScope.ServiceProvider.GetRequiredService<DataContext>();
+            var manualAccount = await context.Accounts
+                .Include(a => a.CryptoAssets).ThenInclude(c => c.Transactions)
+                .Include(a => a.AccountTransactions)
+                .SingleAsync(a => a.Id == manualAccountId);
+
+            manualAccount.Balance.Should().Be(0m);
+            manualAccount.AccountTransactions.Should().HaveCount(3); // 1 auto-deposit + 2 buys
+            var btc = manualAccount.CryptoAssets.Single(c => c.Symbol == "BTC");
+            btc.Balance.Should().Be(0.002471m);
+            btc.TotalInvested.Should().Be(199.8932575m);
+            btc.Transactions.Should().HaveCount(2);
+            manualAccount.AccountTransactions
+                .Where(t => t.TransactionType == EAccountTransactionType.Out)
+                .Should().OnlyContain(t => t.CryptoAssetId == btc.Id);
+        }
+    }
+
     private async Task AssertIntegrationCredentialsAsync(int userId)
     {
         using var scope = _fixture.Factory.Services.CreateScope();

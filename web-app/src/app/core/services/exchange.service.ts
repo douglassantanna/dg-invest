@@ -10,6 +10,7 @@ import { BybitSubMemberDto } from '../models/bybit-sub-member';
 import { CredentialsStatusDto } from '../models/credentials-status';
 import { BybitConnectionGroupDto } from '../models/bybit-connection-group';
 import { BybitBackfillHistoryResponse, ExchangeBackfillJobDto } from '../models/bybit-backfill';
+import { BybitDcaBotImportResultDto, BybitDcaBotOrderInput } from '../models/bybit-dca-import';
 import { ExchangeAccountDetailDto, ExchangeAccountDto, ExchangeTransactionDto } from '../models/exchange-account';
 
 const url = `${environment.apiUrl}/Exchange`;
@@ -70,6 +71,17 @@ export class ExchangeService {
       params,
       ...this.requestOptions(silent),
     });
+  }
+
+  importBybitDcaBotOrders(
+    accountId: number,
+    orders: BybitDcaBotOrderInput[],
+    autoDeposit: boolean
+  ): Observable<Response<BybitDcaBotImportResultDto>> {
+    return this.http.post<Response<BybitDcaBotImportResultDto>>(
+      `${url}/bybit/dca-bot/import/${accountId}`,
+      { orders, autoDeposit }
+    );
   }
 
   getBybitSubMembers(silent = false): Observable<Response<BybitSubMemberDto[]>> {

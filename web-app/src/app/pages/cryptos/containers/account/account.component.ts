@@ -7,7 +7,9 @@ import { RouterModule } from '@angular/router';
 import { ModalComponent } from 'src/app/layout/modal/modal.component';
 import { DepositComponent } from '../deposit/deposit.component';
 import { WithdrawComponent } from '../withdraw/withdraw.component';
+import { ImportBybitDcaComponent } from '../import-bybit-dca/import-bybit-dca.component';
 import { DepositFundCommand, WithdrawFundCommand } from 'src/app/core/models/deposit-fund-command';
+import { BybitDcaBotImportResultDto } from 'src/app/core/models/bybit-dca-import';
 import { AccountDto } from 'src/app/core/services/user.service';
 import { AccountSelectorOption, AccountHealthStatus } from 'src/app/core/models/account-selector-option';
 import { AccountSelectorStateService } from 'src/app/core/services/account-selector-state.service';
@@ -16,7 +18,7 @@ import { CryptoService } from 'src/app/core/services/crypto.service';
 @Component({
   selector: 'app-account',
   standalone: true,
-  imports: [CryptoFilterComponent, CommonModule, FormsModule, AccountTransactionCardComponent, RouterModule, ModalComponent, DepositComponent, WithdrawComponent],
+  imports: [CryptoFilterComponent, CommonModule, FormsModule, AccountTransactionCardComponent, RouterModule, ModalComponent, DepositComponent, WithdrawComponent, ImportBybitDcaComponent],
   templateUrl: './account.component.html',
 })
 export class AccountComponent implements OnInit {
@@ -55,6 +57,7 @@ export class AccountComponent implements OnInit {
   createAccountError = signal('');
   isDepositModalOpen = signal(false);
   isWithdrawModalOpen = signal(false);
+  isDcaImportModalOpen = signal(false);
 
   ngOnInit(): void {
     this.accountState.reload().subscribe({
@@ -203,6 +206,10 @@ export class AccountComponent implements OnInit {
     this.isWithdrawModalOpen.update(isOpen => !isOpen);
   }
 
+  toggleDcaImportModal(): void {
+    this.isDcaImportModalOpen.update(isOpen => !isOpen);
+  }
+
   depositEvent(deposit: DepositFundCommand | null): void {
     this.isDepositModalOpen.set(false);
     if (deposit) this.refreshAccountAfterManualTransaction();
@@ -211,6 +218,13 @@ export class AccountComponent implements OnInit {
   withdrawEvent(withdraw: WithdrawFundCommand | null): void {
     this.isWithdrawModalOpen.set(false);
     if (withdraw) this.refreshAccountAfterManualTransaction();
+  }
+
+  dcaImportEvent(result: BybitDcaBotImportResultDto | null): void {
+    this.isDcaImportModalOpen.set(false);
+    if (result && result.importedCount > 0) {
+      this.refreshAccountAfterManualTransaction();
+    }
   }
 
   private refreshAccountAfterManualTransaction(): void {
