@@ -568,6 +568,29 @@ public class BybitAccountSyncServiceSyncTests
     }
 
     [Fact]
+    public async Task SyncAsync_PendingOrderWhenExecutionHistoryUnavailable_FallsBackToOrderUpdateTimeAndFeeDetails()
+    {
+        var harness = await Harness.CreateAsync();
+        await AddPendingAsync(harness, "pending-no-exec-1", DateTime.UtcNow.AddDays(-10));
+        var closedBuy = LateOrder("pending-no-exec-1", cumExecQty: "0.4", avgPrice: "100", createdMinutesFromNow: -14_400, updatedMinutesFromNow: -1);
+        closedBuy.OrderStatus = "PartiallyFilledCanceled";
+        harness.OrdersById["pending-no-exec-1"] = closedBuy;
+        harness.Bybit.Setup(s => s.GetExecutionHistoryAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<BybitRegion>(), "pending-no-exec-1", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new BybitApiException(10005, "Permission denied", "GET /v5/execution/list"));
+        var processed = CaptureProcessedOrders(harness);
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue(result.Message);
+        var imported = processed.Should().ContainSingle().Subject;
+        imported.Order.OrderId.Should().Be("pending-no-exec-1");
+        imported.Order.CreatedTime.Should().Be(closedBuy.UpdatedTime);
+        imported.Executions.Should().BeEmpty();
+        (await PendingOrderIdsAsync(harness)).Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task SyncAsync_LeavesAPendingOrderThatIsStillOpen()
     {
         var harness = await Harness.CreateAsync();

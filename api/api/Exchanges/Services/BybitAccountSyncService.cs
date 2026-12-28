@@ -905,18 +905,7 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         // Bybit call per order per run for nothing. Null tells the order sync to leave the stored fee as it is.
         IReadOnlyList<BybitExecutionData>? executions = prefetchedFills;
         if (executions is null && !HasImportedExecution(account, order.OrderId))
-        {
-            executions = [];
-            try
-            {
-                executions = await _bybitService.GetExecutionHistoryAsync(apiKey, apiSecret, region, order.OrderId, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException
-                && BybitApiFailureClassifier.Classify(ex).Kind == BybitApiFailureKind.Other)
-            {
-                _logger.LogDebug(ex, "Bybit execution history unavailable for order {OrderId}; using order fee details", order.OrderId);
-            }
-        }
+            executions = await TryGetExecutionHistoryAsync(apiKey, apiSecret, region, order.OrderId, cancellationToken);
 
         return await _orderSyncService.ProcessOrderAsync(
             order,
@@ -1083,7 +1072,7 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
 
             if (IsExecuted(order))
             {
-                var orderFills = await _bybitService.GetExecutionHistoryAsync(apiKey, apiSecret, region, order.OrderId, cancellationToken);
+                var orderFills = await TryGetExecutionHistoryAsync(apiKey, apiSecret, region, order.OrderId, cancellationToken);
                 var datedOrder = DateByCompletion(order, orderFills, out var fillsComplete);
                 var timestamp = TryGetTimestamp(datedOrder, out var completedAt) ? completedAt : DateTimeOffset.MaxValue;
                 _logger.LogInformation("Bybit sync: pending order {OrderId} closed as {Status}; importing it ({FillCount} fill(s), complete: {Complete})",
@@ -1099,6 +1088,25 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         }
 
         return new PendingOrders(knownIds, resolved);
+    }
+
+    private async Task<List<BybitExecutionData>> TryGetExecutionHistoryAsync(
+        string apiKey,
+        string apiSecret,
+        BybitRegion region,
+        string orderId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _bybitService.GetExecutionHistoryAsync(apiKey, apiSecret, region, orderId, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && BybitApiFailureClassifier.Classify(ex).Kind == BybitApiFailureKind.Other)
+        {
+            _logger.LogDebug(ex, "Bybit execution history unavailable for order {OrderId}; using order fee details", orderId);
+            return [];
+        }
     }
 
     // Runs after the events were processed, so a resolved order is only dropped once it was imported.
