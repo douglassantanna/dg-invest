@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using api.Exchanges.Bybit;
 using api.Exchanges.Commands;
 using api.Exchanges.Queries;
@@ -155,6 +156,30 @@ public class ExchangeController : ControllerBase
             return Unauthorized(new Response("Invalid user ID", false));
 
         var result = await _mediator.Send(new GetBybitBackfillHistoryQuery(userId.Value, accountId, limit));
+        return Ok(result);
+    }
+
+    [HttpPost("bybit/dca-bot/import/{accountId:int}")]
+    public async Task<ActionResult<Response>> ImportBybitDcaBotOrders(
+        int accountId,
+        [FromBody] ImportBybitDcaBotOrdersRequest? request)
+    {
+        var userId = GetUserId();
+        if (userId == null)
+            return Unauthorized(new Response("Invalid user ID", false));
+
+        if (request is null)
+            return BadRequest(new Response("Request body is required", false));
+
+        var result = await _mediator.Send(new ImportBybitDcaBotOrdersCommand(
+            userId.Value,
+            accountId,
+            request.ResolvedOrders,
+            request.AutoDeposit));
+
+        if (!result.IsSuccess)
+            return Failure(result);
+
         return Ok(result);
     }
 
@@ -362,4 +387,25 @@ public record BackfillBybitAccountRequest(DateOnly FromDate);
 public record MapBybitAccountRequest(int AccountId, string? ExternalId = null, string? BybitUid = null)
 {
     public string? ResolvedExternalId => string.IsNullOrWhiteSpace(ExternalId) ? BybitUid : ExternalId;
+}
+
+public sealed class ImportBybitDcaBotOrdersRequest
+{
+    [JsonPropertyName("autoDeposit")]
+    public bool AutoDeposit { get; init; } = true;
+
+    [JsonPropertyName("orders")]
+    public List<BybitDcaBotOrderDto>? Orders { get; init; }
+
+    [JsonPropertyName("result")]
+    public BybitDcaBotOrderHistoryEnvelope? Result { get; init; }
+
+    public IReadOnlyList<BybitDcaBotOrderDto> ResolvedOrders =>
+        Orders is { Count: > 0 } ? Orders : Result?.Orders ?? [];
+}
+
+public sealed class BybitDcaBotOrderHistoryEnvelope
+{
+    [JsonPropertyName("orders")]
+    public List<BybitDcaBotOrderDto>? Orders { get; init; }
 }

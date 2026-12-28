@@ -212,7 +212,7 @@
 
     @if (selectedAccountOption(); as currentOption) {
     @if (currentOption.accountType === 'Manual') {
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
       <button type="button" (click)="toggleDepositModal()"
         class="group relative flex items-center justify-center rounded-xl bg-gradient-to-r from-blue-500 to-blue-600 p-6 text-white shadow-lg transition-all duration-300 hover:-translate-y-1 hover:from-blue-600 hover:to-blue-700 hover:shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2">
         <div class="flex items-center space-x-3">
@@ -230,6 +230,14 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 12H4" />
           </svg>
           <h2 class="text-xl font-semibold">Withdraw</h2>
+        </div>
+      </button>
+
+      <button type="button" (click)="toggleDcaImportModal()"
+        class="group relative flex items-center justify-center rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 p-6 text-white shadow-lg transition-all duration-300 hover:-translate-y-1 hover:from-emerald-600 hover:to-emerald-700 hover:shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2">
+        <div class="flex items-center space-x-3">
+          <span class="material-icons text-2xl" aria-hidden="true">smart_toy</span>
+          <h2 class="text-xl font-semibold">Import Bybit DCA</h2>
         </div>
       </button>
     </div>
@@ -336,5 +344,16 @@
 @if (isWithdrawModalOpen()) {
 <app-modal (close)="toggleWithdrawModal()">
   <app-withdraw (withdrawEvent)="withdrawEvent($event)"></app-withdraw>
+</app-modal>
+}
+
+@if (isDcaImportModalOpen() && selectedAccountOption(); as dcaAccount) {
+<app-modal (close)="toggleDcaImportModal()">
+  <app-import-bybit-dca
+    [accountId]="dcaAccount.accountId"
+    [accountName]="dcaAccount.accountName"
+    [currentBalance]="accountDetailsLoading() ? dcaAccount.balance : account().balance"
+    (importCompleted)="dcaImportEvent($event)"
+  ></app-import-bybit-dca>
 </app-modal>
 }
