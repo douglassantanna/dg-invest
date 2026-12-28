@@ -1003,7 +1003,8 @@ public class BybitOrderSyncService : IBybitOrderSyncService
     }
 
     // Price at the time an event happened, from Bybit's candles. Only when Bybit has no {coin}USDT candle does it fall back
-    // to today's CoinMarketCap price. A failed candle request throws, so the event is retried rather than mispriced.
+    // to today's CoinMarketCap price. Failed candle or CoinMarketCap lookups throw, so the event is retried rather than
+    // saved with a zero cost that would distort proportional cost basis.
     private async Task<decimal> GetPriceAtAsync(string symbol, DateTimeOffset at, CancellationToken cancellationToken)
     {
         if (_bybitService is not null && await _bybitService.GetSpotPriceAtAsync(symbol, at, cancellationToken) is { } price)
@@ -1015,18 +1016,11 @@ public class BybitOrderSyncService : IBybitOrderSyncService
 
     private async Task<decimal> GetMarketPriceAsync(string symbol, CancellationToken cancellationToken)
     {
-        try
+        var quote = await _coinMarketCapService.GetQuoteBySymbol(symbol.ToUpperInvariant());
+        if (quote?.Data != null && quote.Data.Any())
         {
-            var quote = await _coinMarketCapService.GetQuoteBySymbol(symbol.ToUpperInvariant());
-            if (quote?.Data != null && quote.Data.Any())
-            {
-                var coin = quote.Data.First().Value;
-                return coin.Quote?.USD?.Price ?? 0;
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not fetch market price for {Symbol}, using 0", symbol);
+            var coin = quote.Data.First().Value;
+            return coin.Quote?.USD?.Price ?? 0;
         }
         return 0;
     }
