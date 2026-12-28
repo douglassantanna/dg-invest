@@ -1041,7 +1041,13 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
             .Where(order => order.AccountId == account.Id)
             .ToListAsync(cancellationToken);
         var knownIds = pending.Select(order => order.OrderId).ToHashSet(StringComparer.Ordinal);
-        var resolved = pending.Where(order => HasImportedOrder(account, order.OrderId)).ToList();
+        var collectedOrderIds = events
+            .Where(syncEvent => syncEvent.Kind == SyncEventKind.Order && syncEvent.Value is BybitOrderData)
+            .Select(syncEvent => ((BybitOrderData)syncEvent.Value).OrderId)
+            .ToHashSet(StringComparer.Ordinal);
+        var resolved = pending
+            .Where(order => HasImportedOrder(account, order.OrderId) || collectedOrderIds.Contains(order.OrderId))
+            .ToList();
         var toCheck = pending.Except(resolved).ToList();
         if (toCheck.Count == 0)
             return new PendingOrders(knownIds, resolved);
@@ -1077,8 +1083,13 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
 
             if (IsExecuted(order))
             {
-                _logger.LogInformation("Bybit sync: pending order {OrderId} closed as {Status}; importing it", order.OrderId, order.OrderStatus);
-                events.Add(new SyncEvent(TryGetTimestamp(order, out var createdAt) ? createdAt : DateTimeOffset.MaxValue, SyncEventKind.Order, order));
+                var orderFills = await _bybitService.GetExecutionHistoryAsync(apiKey, apiSecret, region, order.OrderId, cancellationToken);
+                var datedOrder = DateByCompletion(order, orderFills, out var fillsComplete);
+                var timestamp = TryGetTimestamp(datedOrder, out var completedAt) ? completedAt : DateTimeOffset.MaxValue;
+                _logger.LogInformation("Bybit sync: pending order {OrderId} closed as {Status}; importing it ({FillCount} fill(s), complete: {Complete})",
+                    order.OrderId, order.OrderStatus, orderFills.Count, fillsComplete);
+                // Empty fills make the order sync take fees from the order itself instead of a partial sum.
+                events.Add(new SyncEvent(timestamp, SyncEventKind.Order, datedOrder, fillsComplete ? orderFills : []));
                 resolved.Add(pendingOrder);
             }
             else if (order.OrderStatus is not ("New" or "PartiallyFilled" or "Untriggered"))

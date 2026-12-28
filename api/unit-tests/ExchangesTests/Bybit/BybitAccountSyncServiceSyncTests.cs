@@ -519,7 +519,51 @@ public class BybitAccountSyncServiceSyncTests
         var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
 
         result.IsSuccess.Should().BeTrue(result.Message);
-        processed.Should().ContainSingle().Which.Order.Should().BeSameAs(cancelled);
+        var imported = processed.Should().ContainSingle().Subject.Order;
+        imported.OrderId.Should().Be("pending-1");
+        imported.OrderStatus.Should().Be("PartiallyFilledCanceled");
+        imported.CumExecQty.Should().Be("0.4");
+        (await PendingOrderIdsAsync(harness)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task SyncAsync_PendingOrderClosingAfterInterveningSell_UsesCompletionDateAndOrdersAfterTheSell()
+    {
+        var harness = await Harness.CreateAsync();
+        await AddPendingAsync(harness, "pending-partial-1", DateTime.UtcNow.AddDays(-10));
+        var interveningSell = Order("sell-mid", "Sell", -60);
+        harness.Orders.Add(interveningSell);
+
+        var closedBuy = LateOrder("pending-partial-1", cumExecQty: "0.4", avgPrice: "100", createdMinutesFromNow: -14_400, updatedMinutesFromNow: -1);
+        closedBuy.OrderStatus = "PartiallyFilledCanceled";
+        harness.OrdersById["pending-partial-1"] = closedBuy;
+        var processed = CaptureProcessedOrders(harness);
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue(result.Message);
+        processed.Select(item => item.Order.OrderId).Should().Equal("sell-mid", "pending-partial-1");
+        processed.Last().Order.CreatedTime.Should().Be(closedBuy.UpdatedTime);
+        (await PendingOrderIdsAsync(harness)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task SyncAsync_PendingOrderAlsoCollectedByFills_IsImportedOnceWithCompletionDate()
+    {
+        var harness = await Harness.CreateAsync();
+        await AddPendingAsync(harness, "pending-both-1", DateTime.UtcNow.AddDays(-10));
+        var finalFill = Fill("pending-both-1", "exec-final", "0.4", "100", leavesQty: "0", minutesFromNow: -1);
+        harness.Fills.Add(finalFill);
+        var closedBuy = LateOrder("pending-both-1", cumExecQty: "0.4", avgPrice: "100", createdMinutesFromNow: -14_400, updatedMinutesFromNow: -1);
+        harness.OrdersById["pending-both-1"] = closedBuy;
+        var processed = CaptureProcessedOrders(harness);
+
+        var result = await harness.Service.SyncAsync(harness.Account, CancellationToken.None);
+
+        result.IsSuccess.Should().BeTrue(result.Message);
+        var imported = processed.Should().ContainSingle().Subject;
+        imported.Order.OrderId.Should().Be("pending-both-1");
+        imported.Order.CreatedTime.Should().Be(finalFill.ExecTime);
         (await PendingOrderIdsAsync(harness)).Should().BeEmpty();
     }
 
