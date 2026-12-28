@@ -13,6 +13,7 @@ namespace api.Exchanges.Services;
 public sealed class BybitAccountSyncService : IBybitAccountSyncService
 {
     private readonly TransferCostPolicy _transferCostPolicy;
+    private readonly int _backfillWindowsPerCycle;
     private static readonly TimeSpan SyncOverlap = TimeSpan.FromMinutes(5);
     // Bybit order and transfer history accept at most 7 days per request (deposits and withdrawals 30).
     private static readonly TimeSpan MaxWindow = TimeSpan.FromDays(7);
@@ -36,7 +37,8 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         DataContext context,
         ICoinMarketCapService coinMarketCapService,
         ILogger<BybitAccountSyncService> logger,
-        IOptions<CostBasisSettings>? costBasisSettings = null)
+        IOptions<CostBasisSettings>? costBasisSettings = null,
+        IOptions<BybitSettings>? bybitSettings = null)
     {
         _bybitService = bybitService;
         _orderSyncService = orderSyncService;
@@ -45,6 +47,7 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         _coinMarketCapService = coinMarketCapService;
         _logger = logger;
         _transferCostPolicy = costBasisSettings?.Value.TransferCostPolicy ?? TransferCostPolicy.Legacy;
+        _backfillWindowsPerCycle = Math.Max(1, bybitSettings?.Value.BackfillWindowsPerCycle ?? 4);
     }
 
     public Task<BybitAccountSyncResult> SyncAsync(Account account, CancellationToken cancellationToken)
@@ -330,6 +333,221 @@ public sealed class BybitAccountSyncService : IBybitAccountSyncService
         {
             _logger.LogError(ex, "Bybit historical import failed for account {AccountId}", account.Id);
             return BybitAccountSyncResult.Failed("Bybit historical import failed. Check the sync logs for details.");
+        }
+    }
+
+    public Task<BybitAccountSyncResult> ProcessBackfillJobAsync(
+        Account account,
+        ExchangeBackfillJob job,
+        CancellationToken cancellationToken,
+        int? maxWindows = null)
+        => ProcessBackfillJobAsync(account, job, cancellationToken, maxWindows, retriedWithFreshCredentials: false);
+
+    private async Task<BybitAccountSyncResult> ProcessBackfillJobAsync(
+        Account account,
+        ExchangeBackfillJob job,
+        CancellationToken cancellationToken,
+        int? maxWindows,
+        bool retriedWithFreshCredentials)
+    {
+        var windowsProcessed = 0;
+        try
+        {
+            var syncStatus = await _context.SyncStatuses
+                .FirstOrDefaultAsync(status => status.UserId == account.UserId
+                    && status.AccountId == account.Id
+                    && status.ExchangeName == "Bybit", cancellationToken);
+            if (syncStatus is null)
+            {
+                const string message = "Bybit sync is not configured for this account";
+                job.MarkFailed(message, DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return BybitAccountSyncResult.Skipped(message);
+            }
+
+            if (!syncStatus.IsEnabled)
+            {
+                const string message = "Bybit sync is disabled for this account";
+                job.MarkFailed(message, DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return BybitAccountSyncResult.Skipped(message);
+            }
+
+            if (!await IsIntegrationEnabledAsync(account.UserId, cancellationToken))
+            {
+                const string message = "Bybit integration is disconnected or auto-paused";
+                job.MarkFailed(message, DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return BybitAccountSyncResult.Skipped(message);
+            }
+
+            var apiKey = await BybitCredentialReader.ReadAsync(_keyVaultService, account.UserId, account.Id, "api-key", cancellationToken);
+            var apiSecret = await BybitCredentialReader.ReadAsync(_keyVaultService, account.UserId, account.Id, "api-secret", cancellationToken);
+            if (apiKey.IsUnavailable || apiSecret.IsUnavailable)
+            {
+                job.RecordTransientFailure(KeyVaultSecretReadResult.UnavailableMessage, DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return BybitAccountSyncResult.Failed(KeyVaultSecretReadResult.UnavailableMessage, 503);
+            }
+
+            if (string.IsNullOrWhiteSpace(apiKey.Value) || string.IsNullOrWhiteSpace(apiSecret.Value))
+            {
+                const string message = "Bybit credentials are not configured for this account";
+                job.MarkFailed(message, DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return BybitAccountSyncResult.Skipped(message);
+            }
+
+            var region = BybitEndpoints.Parse(syncStatus.Region);
+            job.MarkRunning(DateTime.UtcNow);
+            await _context.SaveChangesAsync(cancellationToken);
+
+            await EnsureHistoryLoadedAsync(account, cancellationToken);
+
+            var windowLimit = Math.Max(1, maxWindows ?? _backfillWindowsPerCycle);
+            var end = new DateTimeOffset(DateTime.SpecifyKind(job.ToDateUtc, DateTimeKind.Utc));
+            var windowStart = new DateTimeOffset(DateTime.SpecifyKind(job.CursorUtc, DateTimeKind.Utc));
+
+            for (var windowCount = 0; windowStart < end && windowCount < windowLimit; windowCount++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var windowEnd = windowStart + MaxWindow < end ? windowStart + MaxWindow : end;
+                var windowEvents = await CollectEventsAsync(
+                    apiKey.Value, apiSecret.Value, region, (windowStart, windowEnd), dropOutsideWindow: true, account, cancellationToken);
+
+                await PreWarmMissingEventSymbolsAsync(account, windowEvents, cancellationToken);
+
+                var importedOrders = 0;
+                var importedDeposits = 0;
+                var importedWithdrawals = 0;
+                var importedTransfers = 0;
+                var skippedItems = 0;
+                string? lastOrderId = null;
+
+                foreach (var backfillEvent in windowEvents.OrderBy(item => item.Timestamp).ThenBy(item => item.Kind))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var succeeded = await ProcessEventAsync(
+                        backfillEvent, account, region, apiKey.Value, apiSecret.Value, "BybitBackfill", cancellationToken);
+
+                    if (!succeeded)
+                    {
+                        skippedItems++;
+                        continue;
+                    }
+
+                    switch (backfillEvent.Kind)
+                    {
+                        case SyncEventKind.Order:
+                            importedOrders++;
+                            if (backfillEvent.Value is BybitOrderData order)
+                                lastOrderId = order.OrderId;
+                            break;
+                        case SyncEventKind.Deposit:
+                            importedDeposits++;
+                            break;
+                        case SyncEventKind.Withdrawal:
+                            importedWithdrawals++;
+                            break;
+                        case SyncEventKind.InternalTransfer:
+                        case SyncEventKind.UniversalTransfer:
+                            importedTransfers++;
+                            break;
+                    }
+                }
+
+                job.RecordWindowProgress(
+                    windowEnd.UtcDateTime,
+                    importedOrders,
+                    importedDeposits,
+                    importedWithdrawals,
+                    importedTransfers,
+                    skippedItems,
+                    lastOrderId,
+                    DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                windowsProcessed++;
+                windowStart = windowEnd;
+            }
+
+            if (job.CursorUtc < job.ToDateUtc)
+                return BybitAccountSyncResult.Succeeded($"Historical import in progress ({job.CalculateProgressPercent()}%).", windowsProcessed);
+
+            await ReconcileCurrentCryptoBalancesAsync(account, apiKey.Value, apiSecret.Value, region, cancellationToken);
+
+            await _orderSyncService.UpsertSyncStatusAsync(
+                account.UserId,
+                account.Id,
+                job.LastOrderId,
+                cancellationToken,
+                job.ToDateUtc);
+            if (job.SkippedItems > 0)
+            {
+                var warning = SkippedItemsWarning(job.SkippedItems);
+                await _orderSyncService.MarkSyncStatusWarningAsync(account.UserId, account.Id, warning, cancellationToken);
+            }
+
+            job.MarkCompleted(DateTime.UtcNow);
+            await _context.SaveChangesAsync(cancellationToken);
+
+            var summary = job.SkippedItems > 0
+                ? $"Imported {job.TotalImported} Bybit historical items without changing the cash balance. {SkippedItemsWarning(job.SkippedItems)}"
+                : $"Imported {job.TotalImported} Bybit historical items without changing the cash balance.";
+            return BybitAccountSyncResult.Succeeded(summary, windowsProcessed);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (BybitApiException ex)
+        {
+            var failure = BybitApiFailureClassifier.Classify(ex);
+            if (failure.Kind == BybitApiFailureKind.PermanentCredential && !retriedWithFreshCredentials)
+            {
+                BybitCredentialReader.Invalidate(_keyVaultService, account.UserId, account.Id);
+                return await ProcessBackfillJobAsync(account, job, cancellationToken, maxWindows, retriedWithFreshCredentials: true);
+            }
+
+            if (failure.Kind == BybitApiFailureKind.RateLimited)
+            {
+                job.RecordRateLimitPause(DateTime.UtcNow);
+                await _context.SaveChangesAsync(cancellationToken);
+                return RateLimited(account, failure);
+            }
+
+            var message = BybitErrorMessages.Describe(ex, "the historical import");
+            if (failure.Kind == BybitApiFailureKind.PermanentCredential)
+            {
+                await PauseForPermanentCredentialFailureAsync(account, failure, message, cancellationToken);
+                job.MarkFailed(message, DateTime.UtcNow);
+            }
+            else
+            {
+                job.RecordTransientFailure(message, DateTime.UtcNow);
+            }
+
+            await _context.SaveChangesAsync(cancellationToken);
+            return BybitAccountSyncResult.Failed(message, 400, failure.Kind, failure.Code, failure.Endpoint, windowsProcessed);
+        }
+        catch (BybitRateLimitException ex)
+        {
+            job.RecordRateLimitPause(DateTime.UtcNow);
+            await _context.SaveChangesAsync(cancellationToken);
+            return RateLimited(account, BybitApiFailureClassifier.Classify(ex));
+        }
+        catch (BybitTransportException ex)
+        {
+            var message = BybitErrorMessages.Unreachable(ex.Endpoint);
+            job.RecordTransientFailure(message, DateTime.UtcNow);
+            await _context.SaveChangesAsync(cancellationToken);
+            return BybitAccountSyncResult.Failed(message, 503, BybitApiFailureKind.Transport, "transport", ex.Endpoint, windowsProcessed);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Bybit historical import failed for account {AccountId} (job {JobId})", account.Id, job.Id);
+            job.RecordTransientFailure("Bybit historical import failed. Check the sync logs for details.", DateTime.UtcNow);
+            await _context.SaveChangesAsync(cancellationToken);
+            return BybitAccountSyncResult.Failed("Bybit historical import failed. Check the sync logs for details.", windowsProcessed: windowsProcessed);
         }
     }
 

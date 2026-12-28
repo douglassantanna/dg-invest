@@ -1545,6 +1545,45 @@ public class ExchangeControllerIntegrationTests
         CreatedTime = DateTimeOffset.Parse(createdTime).ToUnixTimeMilliseconds().ToString()
     };
 
+    [Fact]
+    public async Task BybitBackfill_QueuesAsyncJobRejectsDuplicateAndCompletesViaTimerWithHistory()
+    {
+        var (userId, accountId) = await CreateExchangeSyncAccountAsync();
+        using var client = _fixture.Factory.CreateAuthenticatedClient(userId);
+        var fromDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-5));
+
+        var enqueueResponse = await client.PostAsJsonAsync(
+            $"/api/Exchange/bybit/backfill/{accountId}",
+            new { fromDate = fromDate.ToString("yyyy-MM-dd") });
+
+        enqueueResponse.StatusCode.Should().Be(HttpStatusCode.Accepted);
+        var enqueueJson = JsonDocument.Parse(await enqueueResponse.Content.ReadAsStringAsync());
+        var jobId = enqueueJson.RootElement.GetProperty("data").GetProperty("id").GetInt32();
+        enqueueJson.RootElement.GetProperty("data").GetProperty("status").GetString().Should().Be(ExchangeBackfillJob.QueuedStatus);
+
+        var duplicateResponse = await client.PostAsJsonAsync(
+            $"/api/Exchange/bybit/backfill/{accountId}",
+            new { fromDate = fromDate.ToString("yyyy-MM-dd") });
+        duplicateResponse.StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+        var activeHistoryResponse = await client.GetAsync($"/api/Exchange/bybit/backfill/history?accountId={accountId}");
+        activeHistoryResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var activeHistoryJson = JsonDocument.Parse(await activeHistoryResponse.Content.ReadAsStringAsync());
+        activeHistoryJson.RootElement.GetProperty("data").GetProperty("activeJob").GetProperty("id").GetInt32().Should().Be(jobId);
+
+        await _fixture.RunBybitOrderSyncAsync();
+
+        var completedHistoryResponse = await client.GetAsync($"/api/Exchange/bybit/backfill/history?accountId={accountId}");
+        completedHistoryResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var completedHistoryJson = JsonDocument.Parse(await completedHistoryResponse.Content.ReadAsStringAsync());
+        var data = completedHistoryJson.RootElement.GetProperty("data");
+        data.TryGetProperty("activeJob", out _).Should().BeFalse();
+        var historyItem = data.GetProperty("history").EnumerateArray().Single();
+        historyItem.GetProperty("id").GetInt32().Should().Be(jobId);
+        historyItem.GetProperty("status").GetString().Should().Be(ExchangeBackfillJob.CompletedStatus);
+        historyItem.GetProperty("progressPercent").GetInt32().Should().Be(100);
+    }
+
     private async Task AssertIntegrationCredentialsAsync(int userId)
     {
         using var scope = _fixture.Factory.Services.CreateScope();

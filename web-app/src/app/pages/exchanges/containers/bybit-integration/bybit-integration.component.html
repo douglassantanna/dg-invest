@@ -157,9 +157,16 @@
                       <div class="mt-1 font-mono text-xs text-gray-500 dark:text-gray-400">UID {{ account.externalId || 'Not mapped' }}</div>
                     </td>
                     <td class="px-5 py-4">
-                      <span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold" [ngClass]="statusClasses(account)">
-                        {{ statusLabel(account) }}
-                      </span>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold" [ngClass]="statusClasses(account)">
+                          {{ statusLabel(account) }}
+                        </span>
+                        @if (activeBackfillFor(account.accountId); as activeJob) {
+                          <span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold" [ngClass]="backfillStatusClasses(activeJob.status)">
+                            {{ backfillStatusLabel(activeJob.status) }}@if (activeJob.status === 'Running') { · {{ activeJob.progressPercent }}% }
+                          </span>
+                        }
+                      </div>
                       @if (account.lastErrorMessage) {
                         <div class="mt-1 text-xs text-red-600 dark:text-red-400">{{ account.lastErrorMessage }}</div>
                       }
@@ -182,6 +189,69 @@
           </div>
         }
       </section>
+
+      @if (hasAccounts || backfillHistory.length > 0) {
+        <section data-testid="integration-backfill-history" class="overflow-hidden rounded-2xl border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 p-5 dark:border-gray-700">
+            <div>
+              <h2 class="font-semibold text-gray-900 dark:text-gray-100">Historical imports</h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">All historical imports executed across your Bybit accounts.</p>
+            </div>
+            <span class="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+              {{ backfillHistory.length }} {{ backfillHistory.length === 1 ? 'run' : 'runs' }}
+            </span>
+          </div>
+
+          @if (backfillHistory.length === 0) {
+            <div class="p-6 text-sm text-gray-500 dark:text-gray-400">
+              No historical imports have been run yet. Open an account to start a historical import.
+            </div>
+          } @else {
+            <div class="overflow-x-auto">
+              <table class="w-full text-sm">
+                <thead>
+                  <tr class="border-b border-gray-200 text-left text-xs uppercase tracking-wider text-gray-500 dark:border-gray-700 dark:text-gray-400">
+                    <th class="px-5 py-3 font-medium">Account</th>
+                    <th class="px-5 py-3 font-medium">Period</th>
+                    <th class="px-5 py-3 font-medium">Executed</th>
+                    <th class="px-5 py-3 font-medium">Status</th>
+                    <th class="px-5 py-3 font-medium">Summary</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (job of backfillHistory; track job.id) {
+                    <tr class="border-b border-gray-100 last:border-0 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-900/40">
+                      <td class="px-5 py-3 font-semibold text-gray-900 dark:text-gray-100">
+                        <a [routerLink]="['/exchanges', 'bybit', job.accountId]" class="hover:text-yellow-700 dark:hover:text-yellow-400">
+                          {{ job.accountName }}
+                        </a>
+                      </td>
+                      <td class="px-5 py-3 font-mono text-xs text-gray-900 dark:text-gray-100">{{ formatBackfillPeriod(job) }}</td>
+                      <td class="px-5 py-3 text-xs text-gray-500 dark:text-gray-400">
+                        <div>{{ formatDate(job.createdAtUtc) }}</div>
+                        @if (job.completedAtUtc) {
+                          <div class="mt-0.5 text-[11px] opacity-80">Finished {{ formatDate(job.completedAtUtc) }}</div>
+                        }
+                      </td>
+                      <td class="px-5 py-3">
+                        <span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold" [ngClass]="backfillStatusClasses(job.status)">
+                          {{ backfillStatusLabel(job.status) }}@if (job.status === 'Running') { · {{ job.progressPercent }}% }
+                        </span>
+                      </td>
+                      <td class="px-5 py-3 text-xs text-gray-700 dark:text-gray-300">
+                        <div>{{ formatBackfillSummary(job) }}</div>
+                        @if (job.errorMessage) {
+                          <div class="mt-1 text-red-600 dark:text-red-400">{{ job.errorMessage }}</div>
+                        }
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+        </section>
+      }
 
     </div>
   </section>

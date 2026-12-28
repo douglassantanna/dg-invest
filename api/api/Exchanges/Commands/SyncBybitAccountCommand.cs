@@ -1,4 +1,5 @@
 using api.Data;
+using api.Exchanges.Models;
 using api.Exchanges.Services;
 using api.Shared;
 using MediatR;
@@ -33,6 +34,15 @@ public sealed class SyncBybitAccountCommandHandler : IRequestHandler<SyncBybitAc
 
         if (account is null)
             return new Response("Bybit exchange account not found", false, 404);
+
+        var hasActiveBackfill = await _context.ExchangeBackfillJobs
+            .AsNoTracking()
+            .AnyAsync(job => job.AccountId == account.Id
+                && job.Exchange == "Bybit"
+                && (job.Status == ExchangeBackfillJob.QueuedStatus || job.Status == ExchangeBackfillJob.RunningStatus),
+                cancellationToken);
+        if (hasActiveBackfill)
+            return new Response("A historical import is currently in progress for this account.", false, 409);
 
         var result = await _accountSyncService.SyncAsync(account, cancellationToken);
         return result.IsSuccess
