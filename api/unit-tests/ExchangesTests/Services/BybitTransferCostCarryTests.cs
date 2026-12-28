@@ -134,6 +134,45 @@ public class BybitTransferCostCarryTests
         Btc(account).Transactions.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task CryptoTransferIn_WhenBybitHasNoCandleAndCoinMarketCapFails_ThrowsWithoutRecordingZeroPriceTransfer()
+    {
+        using var context = CreateContext();
+        var sub = await AddAccountAsync(context, SubUid, ("BTC", 0m, 0m));
+        var coinMarketCap = new Mock<ICoinMarketCapService>();
+        coinMarketCap.Setup(c => c.GetQuoteBySymbol("BTC"))
+            .ThrowsAsync(new HttpRequestException("CoinMarketCap unavailable"));
+        var sut = CreateService(context, BybitWithCandlePrice(null).Object, coinMarketCap.Object);
+
+        var act = () => sut.ProcessInternalTransferAsync(
+            BtcTransfer("t-fail-1", "0.4", from: "999", to: SubUid),
+            sub,
+            1,
+            CancellationToken.None,
+            applyCashBalance: false);
+
+        await act.Should().ThrowAsync<HttpRequestException>();
+        Btc(sub).Transactions.Should().BeEmpty();
+        (await context.AccountTransactions.CountAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task CryptoDeposit_WhenBybitHasNoCandleAndCoinMarketCapFails_ThrowsWithoutRecordingZeroPriceTransfer()
+    {
+        using var context = CreateContext();
+        var account = await AddAccountAsync(context, SubUid, ("BTC", 0m, 0m));
+        var coinMarketCap = new Mock<ICoinMarketCapService>();
+        coinMarketCap.Setup(c => c.GetQuoteBySymbol("BTC"))
+            .ThrowsAsync(new HttpRequestException("CoinMarketCap unavailable"));
+        var sut = CreateService(context, BybitWithCandlePrice(null).Object, coinMarketCap.Object);
+
+        var act = () => sut.ProcessDepositAsync(BtcDeposit(), account, 1, CancellationToken.None, applyCashBalance: false);
+
+        await act.Should().ThrowAsync<HttpRequestException>();
+        Btc(account).Transactions.Should().BeEmpty();
+        (await context.AccountTransactions.CountAsync()).Should().Be(0);
+    }
+
     private static CryptoAsset Btc(Account account) => account.CryptoAssets.Single(a => a.Symbol == "BTC");
 
     private static BybitInternalTransferRow BtcTransfer(string id, string amount, string from, string to) => new()
